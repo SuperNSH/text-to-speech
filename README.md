@@ -12,7 +12,7 @@ In the app's directory:
 nsh add nsh-text-to-speech
 ```
 
-Needs NSH 0.7.1 or later. In a Rust app, `cargo add nsh-text-to-speech` pulls in nsh-core 0.7.
+Needs NSH 0.8.0 or later. In a Rust app, `cargo add nsh-text-to-speech` pulls in nsh-core 0.8.
 
 In TSX, import from `nsh-text-to-speech`, `nsh-text-to-speech/rust` and `nsh-text-to-speech/memory`.
 
