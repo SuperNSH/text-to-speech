@@ -1,9 +1,3 @@
-// Plan for Text to speech in this repo. Phases run in order for each area:
-// implement, audit, unit tests, device test, vision, smoke.
-// Gates on every area: cargo fmt --check, cargo clippy -D warnings, cargo test.
-// device-test, vision and smoke stay blocked: CI has no device or browser
-// runner, and the vision and smoke gates were never built.
-
 export type Phase = "implement" | "audit" | "unit-tests" | "device-test" | "vision" | "smoke";
 
 export interface Area {

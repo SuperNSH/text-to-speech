@@ -1,9 +1,5 @@
 name: Changelog Release
 
-# A new version heading in CHANGELOG.md on master is a release: this bumps the versions, tags the
-# commit, creates the GitHub release and publishes the crates. The same flow as freeoxide/gpui-query.
-# Run by hand, it finishes whatever of the newest version is missing.
-
 on:
   push:
     branches: [master]
@@ -27,7 +23,7 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       should_publish: ${{ steps.plan.outputs.should_publish }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: master
 
@@ -92,7 +88,6 @@ jobs:
 
   publish:
     needs: release
-    # Runs while the newest version is missing from crates.io, and skips once it is there.
     if: needs.release.outputs.should_publish == 'true'
     uses: ./.github/workflows/publish.yml
     with:

@@ -1,8 +1,5 @@
 name: Publish crates (Manual)
 
-# Publishes nsh-text-to-speech to crates.io from an existing tag. changelog-release.yml calls it; by hand it recovers
-# a version that failed halfway: a rerun uploads only what crates.io does not have.
-
 on:
   workflow_call:
     inputs:
@@ -15,7 +12,6 @@ on:
         description: "Existing tag, such as v0.1.0"
         required: true
 
-# One publish at a time; never cancelled halfway.
 concurrency:
   group: publish
   cancel-in-progress: false
@@ -32,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: refs/tags/${{ inputs.tag }}
           persist-credentials: false
@@ -49,7 +45,7 @@ jobs:
           grep -qE "^## \[?${version//./\\.}(\]| )" CHANGELOG.md || { echo "CHANGELOG.md has no $version entry"; exit 1; }
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: stable
 
