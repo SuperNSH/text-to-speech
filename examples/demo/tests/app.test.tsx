@@ -1,10 +1,5 @@
-// The demo's screen on the memory engine: speaking settles through its
-// events, blank text refuses with its code, utterances interrupt, queue and
-// cancel, pause holds one, synthesize answers WAV bytes, and the voice list
-// picks a voice or refuses one not installed. No real engine, no audio.
 import { expect, open, test } from "nsh/test";
 
-/** The demo opened with its whole column on screen, ready on the memory engine. */
 async function demo() {
   const app = await open("../App.tsx", { width: 420, height: 1800 });
   await app.waitFor("text:engine ready");

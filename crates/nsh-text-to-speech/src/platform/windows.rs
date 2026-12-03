@@ -1,12 +1,3 @@
-//! Windows: `SpeechSynthesizer` renders each utterance to a stream and `MediaPlayer` plays it,
-//! as tts-rs does. WinRT reports no progress inside an utterance, so one utterance's events are
-//! `start`, then exactly one of `finish`, `cancel` or `error` — a queue failure before the
-//! `start` fires its `error` alone, as a refused render does. The queue runs on its own threads,
-//! so `speak` resolves at once with its id; awaiting the utterance's end is
-//! `await_speak_completion`'s job. A starter spawn the OS refuses settles the refused call's own
-//! utterance with `error` (the same `Backend` failure the call reports) and dequeues it, so
-//! nothing speaks once its call reported failure.
-
 use std::{
     collections::VecDeque,
     future::ready,
@@ -33,7 +24,6 @@ use crate::{
 
 pub(crate) struct NativeBackend;
 
-/// One utterance the backend holds: the one playing, or one waiting behind it.
 struct Held {
     id: UtteranceId,
     text: String,
@@ -49,7 +39,6 @@ struct Settings {
 }
 
 impl Default for Settings {
-    /// flutter_tts's defaults; its rate 0.5 is normal speed on Windows.
     fn default() -> Self {
         Self {
             rate: 0.5,
@@ -60,13 +49,6 @@ impl Default for Settings {
     }
 }
 
-/// The queue and the settings, behind one lock; the WinRT objects live in [`OBJECTS`].
-///
-/// At most one of `pending_start`, `starting` and `playing` is set: an utterance is accepted,
-/// then held by its starter while it renders (stop and interrupt cannot reach its sink then, so
-/// they set `revoke_start` and the starter fires the cancel itself), then attached and live —
-/// the starter's claim ends under the same lock that sets `playing`, so no state ever holds
-/// both. `waiting` holds the rest, first in, first out.
 struct Inner {
     pending_start: Option<Held>,
     waiting: VecDeque<Held>,
@@ -101,8 +83,6 @@ struct Objects {
     player: MediaPlayer,
 }
 
-/// One activation for the process. A device that cannot activate the synthesizer never can, so
-/// the first failure is kept and every call reports it again.
 static OBJECTS: LazyLock<Result<Objects, SpeechError>> = LazyLock::new(create_objects);
 
 fn create_objects() -> Result<Objects, SpeechError> {
@@ -112,7 +92,6 @@ fn create_objects() -> Result<Objects, SpeechError> {
     player
         .SetAudioCategory(MediaPlayerAudioCategory::Speech)
         .map_err(win_error)?;
-    // The player's events are registered per attached utterance, in `register_events`.
     Ok(Objects { synth, player })
 }
 
@@ -124,8 +103,6 @@ fn objects() -> Result<Objects, SpeechError> {
     (*OBJECTS).clone()
 }
 
-/// flutter_tts's Windows mapping: rate 0 to 1 becomes SpeakingRate 0.5 to 1.5, so 0.5 speaks at
-/// normal speed.
 fn winrt_rate(rate: f32) -> f64 {
     f64::from(rate) + 0.5
 }
@@ -134,7 +111,6 @@ fn win_error(error: WinError) -> SpeechError {
     SpeechError::new(ErrorKind::Backend).with_status(i64::from(error.code().0))
 }
 
-/// The synthesizer's class is missing on Windows installs without the speech feature.
 fn engine_error(error: WinError) -> SpeechError {
     if error.code() == REGDB_E_CLASSNOTREG {
         SpeechError::new(ErrorKind::EngineMissing).with_status(i64::from(error.code().0))
@@ -143,17 +119,14 @@ fn engine_error(error: WinError) -> SpeechError {
     }
 }
 
-/// A render WinRT refused is a synthesis fault; a failure around it is a backend fault.
 fn synthesis_error(error: WinError) -> SpeechError {
     SpeechError::new(ErrorKind::SynthesisFailed).with_status(i64::from(error.code().0))
 }
 
-/// BCP-47 tags differ in case alone (`en-US` and `en-us`).
 fn language_matches(voice_language: &str, tag: &str) -> bool {
     voice_language.eq_ignore_ascii_case(tag)
 }
 
-/// Fires one event from outside the queue lock: a handler may call the backend back.
 fn fire(sink: &EventSink, id: UtteranceId, kind: UtteranceEventKind) {
     sink(UtteranceEvent {
         utterance_id: id,
@@ -169,7 +142,6 @@ fn installed_voices() -> Result<Vec<VoiceInformation>, SpeechError> {
 }
 
 fn to_voice(voice: VoiceInformation) -> Result<Voice, SpeechError> {
-    // AllVoices lists installed voices only, and Windows exposes no per-voice network flag.
     Ok(Voice {
         id: voice.Id().map_err(win_error)?.to_string(),
         name: voice.DisplayName().map_err(win_error)?.to_string(),
@@ -179,7 +151,6 @@ fn to_voice(voice: VoiceInformation) -> Result<Voice, SpeechError> {
     })
 }
 
-/// The installed voice for a language tag, if one exists.
 fn voice_for_language(tag: &str) -> Result<Option<VoiceInformation>, SpeechError> {
     for voice in installed_voices()? {
         let language = voice.Language().map_err(win_error)?.to_string();
@@ -190,7 +161,6 @@ fn voice_for_language(tag: &str) -> Result<Option<VoiceInformation>, SpeechError
     Ok(None)
 }
 
-/// The installed voice with `id`, if one exists.
 fn voice_for_id(id: &str) -> Result<Option<VoiceInformation>, SpeechError> {
     for voice in installed_voices()? {
         if voice.Id().map_err(win_error)? == id {
@@ -200,8 +170,6 @@ fn voice_for_id(id: &str) -> Result<Option<VoiceInformation>, SpeechError> {
     Ok(None)
 }
 
-/// Applies the settings to the one synthesizer that serves every utterance. Two renders that
-/// interleave across a cancel can trade settings; the abandoned render is the only casualty.
 fn apply_settings(objects: &Objects, settings: &Settings) -> Result<(), SpeechError> {
     let options = objects.synth.Options().map_err(win_error)?;
     options
@@ -234,8 +202,6 @@ async fn render(
         .map_err(synthesis_error)
 }
 
-/// The blocking render, for the player's own event threads: no executor runs there, so `join` is
-/// the only wait. tts-rs starts the next utterance the same way.
 fn render_blocking(
     objects: &Objects,
     settings: &Settings,
@@ -251,13 +217,11 @@ fn render_blocking(
         .map_err(synthesis_error)
 }
 
-/// Wraps a rendered stream for the player.
 fn to_source(stream: &SpeechSynthesisStream) -> Result<MediaSource, SpeechError> {
     let content_type = stream.ContentType().map_err(win_error)?;
     MediaSource::CreateFromStream(stream, &content_type).map_err(win_error)
 }
 
-/// Reads a rendered stream whole: the WAV bytes `synthesize` resolves with.
 async fn read_all(stream: &SpeechSynthesisStream) -> Result<Vec<u8>, SpeechError> {
     let size = stream.Size().map_err(win_error)?;
     let size = u32::try_from(size).map_err(|_| SpeechError::new(ErrorKind::Backend))?;
@@ -273,15 +237,6 @@ async fn read_all(stream: &SpeechSynthesisStream) -> Result<Vec<u8>, SpeechError
     Ok(bytes)
 }
 
-/// Runs the queue on its own thread: `speak` and `stop` resolve at once, and a caller that goes
-/// away never strands the queue.
-///
-/// A thread is spawned only when something is to start, nothing is attached, and no starter
-/// holds a claim — a starter between utterances re-claims on its own, and attached audio
-/// advances the queue through its own handlers — so a burst of calls does not spawn a thread
-/// each. The spawn runs under the lock, so a refusal settles the refused call's own utterance
-/// (`id`) in the same critical section: no racing starter can claim work whose call is about to
-/// report failure. A spawn the OS refuses settles as a coded error, never a panic.
 fn nudge(id: Option<UtteranceId>) -> Result<(), SpeechError> {
     let mut inner = lock();
     let needed = !inner.starting
@@ -308,9 +263,6 @@ fn nudge(id: Option<UtteranceId>) -> Result<(), SpeechError> {
     Err(error)
 }
 
-/// Takes the utterance a starter runs next, promoting the waiting front only when it takes it:
-/// what is promoted always has a starter, and its claim is minted with the flag. `None` when
-/// audio is attached (its end advances the queue), a starter already runs, or nothing waits.
 fn claim_front() -> Option<(Held, Settings, StartClaim)> {
     let mut inner = lock();
     if inner.starting || inner.playing.is_some() {
@@ -324,14 +276,9 @@ fn claim_front() -> Option<(Held, Settings, StartClaim)> {
     Some((held, inner.settings.clone(), StartClaim::granted()))
 }
 
-/// Where a stop's cancel goes. Attached audio wins even over a `starting` flag: revoking a
-/// starter whose utterance already plays would drop the cancel silently (the claim ends with
-/// the attach, but the preference is pinned here).
 #[derive(Debug, PartialEq, Eq)]
 enum StopRoute {
-    /// The starter holds the utterance; only it can fire the cancel, at its attach.
     RevokeStarter,
-    /// The queue's own utterance — pending or attached — is taken right here.
     TakeHeld,
 }
 
@@ -343,8 +290,6 @@ fn stop_route(starting: bool, playing: bool) -> StopRoute {
     }
 }
 
-/// Takes the running utterance out for a cancel. While its starter renders it, the starter is
-/// told instead (`revoke_start`): it holds the utterance, so only it can fire the event.
 fn take_cancelled(inner: &mut Inner) -> Option<Held> {
     match stop_route(inner.starting, inner.playing.is_some()) {
         StopRoute::RevokeStarter => {
@@ -353,7 +298,6 @@ fn take_cancelled(inner: &mut Inner) -> Option<Held> {
         }
         StopRoute::TakeHeld => {
             inner.paused = false;
-            // Pause only cuts the audio; the next utterance's SetSource replaces it.
             if let Ok(objects) = &*OBJECTS {
                 let _ = objects.player.Pause();
             }
@@ -362,15 +306,10 @@ fn take_cancelled(inner: &mut Inner) -> Option<Held> {
     }
 }
 
-/// Takes everything a stop cancels, under the lock: the running utterance by its route, and
-/// the whole waiting queue with it. The sinks fire after, outside the lock.
 fn take_stopped(inner: &mut Inner) -> (Option<Held>, VecDeque<Held>) {
     (take_cancelled(inner), std::mem::take(&mut inner.waiting))
 }
 
-/// Takes one utterance back out of the queue by id: the settlement of a refused starter spawn,
-/// so nothing of a call that reported failure is left to speak. `None` when no slot holds the
-/// id — a concurrent stop already cancelled it, and its cancel fired there.
 fn take_held_by_id(inner: &mut Inner, id: UtteranceId) -> Option<Held> {
     if inner
         .pending_start
@@ -383,19 +322,10 @@ fn take_held_by_id(inner: &mut Inner, id: UtteranceId) -> Option<Held> {
     inner.waiting.remove(index)
 }
 
-/// Whether an admitted utterance goes straight to `pending_start`: only when nothing plays,
-/// nothing renders and nothing waits to be started. Everything else queues behind, in order.
 fn admits_to_pending_start(inner: &Inner) -> bool {
     inner.playing.is_none() && !inner.starting && inner.pending_start.is_none()
 }
 
-/// Registers the events of one attached utterance, removing the previous attach's handlers
-/// first. `MediaEnded` and `MediaFailed` carry no utterance, so each attach's handlers capture
-/// theirs and ignore a firing whose utterance is not the one playing: a stale firing delivered
-/// to a removed handler cannot land, and one delivered to these handlers is ignored unless this
-/// utterance plays. What the id cannot tell apart is a firing for replaced audio that WinRT
-/// delivers to these handlers after re-registration; WinRT documents no such firing for a
-/// paused player whose source is replaced, so that residual is accepted, not excluded.
 fn register_events(
     inner: &mut Inner,
     player: &MediaPlayer,
@@ -423,8 +353,6 @@ fn register_events(
     }
 }
 
-/// The outcome of attaching a rendered utterance: it plays, it was cancelled while it rendered,
-/// or the player refused it.
 enum Attached {
     Playing,
     Cancelled(Held),
@@ -443,16 +371,12 @@ fn attach(
         return Attached::Cancelled(held);
     }
     let id = held.id;
-    // A pause that began while the utterance rendered still holds; resume plays it.
     let attached = register_events(inner, player, id)
         .and_then(|()| player.SetSource(source))
         .and_then(|()| if inner.paused { Ok(()) } else { player.Play() });
     match attached {
         Ok(()) => {
             inner.playing = Some(held);
-            // The claim ends where `playing` begins, under this same lock: no state holds both
-            // flags, so a stop here cannot misroute to the starter, and the queue's own
-            // handlers never see a stale claim.
             claim.end(inner);
             Attached::Playing
         }
@@ -460,24 +384,15 @@ fn attach(
     }
 }
 
-/// Holds a starter's claim for as long as it lives. `starting` is set in exactly one place —
-/// `claim_front`, which mints the claim — and cleared in exactly one, [`StartClaim::end`]:
-/// called by `attach` under its own lock when the utterance goes live, and by `Drop` for every
-/// other exit — return, failed render, refused attach, even a panic — so no exit path wedges
-/// the flag and stalls the queue. The stale `revoke_start` of a claim that never reached its
-/// attach goes with it.
 struct StartClaim {
     active: bool,
 }
 
 impl StartClaim {
-    /// The claim `claim_front` grants alongside its flag.
     fn granted() -> Self {
         Self { active: true }
     }
 
-    /// Ends the claim on state the caller already holds the lock for, so the end is atomic with
-    /// the caller's own change; the later `Drop` is then a no-op.
     fn end(&mut self, inner: &mut Inner) {
         inner.starting = false;
         inner.revoke_start = false;
@@ -493,8 +408,6 @@ impl Drop for StartClaim {
     }
 }
 
-/// Starts the next utterance: renders it, fires its `start`, and attaches its audio. A render or
-/// attach failure fails that utterance and the next is tried, so the queue always drains.
 fn start_queue_blocking() {
     while let Some((held, settings, mut claim)) = claim_front() {
         let objects = match objects() {
@@ -536,7 +449,6 @@ fn start_queue_blocking() {
 fn handle_ended(id: UtteranceId) -> Result<(), WinError> {
     let finished = {
         let mut inner = lock();
-        // A stale firing: the utterance this handler was registered for is not playing.
         if inner.playing.as_ref().map(|held| held.id) != Some(id) {
             return Ok(());
         }
@@ -549,7 +461,6 @@ fn handle_ended(id: UtteranceId) -> Result<(), WinError> {
     Ok(())
 }
 
-/// A playback failure is the platform service failing another way, not a synthesis fault.
 fn playback_error(status: Option<i64>) -> SpeechError {
     let error = SpeechError::new(ErrorKind::Backend);
     match status {
@@ -588,7 +499,6 @@ impl Backend for NativeBackend {
     fn init(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
         Box::pin(async {
             objects()?;
-            // A Windows device with no installed voice cannot speak at all.
             if installed_voices()?.is_empty() {
                 return Err(SpeechError::new(ErrorKind::EngineMissing));
             }
@@ -633,9 +543,6 @@ impl Backend for NativeBackend {
             if let Some(held) = cancelled {
                 fire(&held.sink, held.id, UtteranceEventKind::Cancel);
             }
-            // A refused spawn settles this utterance inside `nudge` itself, under the lock that
-            // saw the refusal, so nothing of this call is left queued to speak after the
-            // failure it reports.
             nudge(Some(id))?;
             Ok(Some(id))
         })
@@ -643,8 +550,6 @@ impl Backend for NativeBackend {
 
     fn stop(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
         Box::pin(async move {
-            // The whole queue is cancelled with the running utterance, each sink exactly once
-            // and nothing starts after — so no starter is nudged here.
             let (running, waiting) = {
                 let mut inner = lock();
                 take_stopped(&mut inner)
@@ -728,7 +633,6 @@ impl Backend for NativeBackend {
 
     fn languages(&self) -> BackendFuture<'_, Result<Vec<String>, SpeechError>> {
         Box::pin(async move {
-            // One entry per language, in the order the voices report them.
             let mut languages: Vec<String> = Vec::new();
             for voice in installed_voices()? {
                 let tag = voice.Language().map_err(win_error)?.to_string();
@@ -741,12 +645,10 @@ impl Backend for NativeBackend {
     }
 
     fn max_speech_input_length(&self) -> BackendFuture<'_, Result<Option<usize>, SpeechError>> {
-        // WinRT documents no input limit.
         Box::pin(ready(Ok(None)))
     }
 
     fn set_language(&self, tag: &str) -> BackendFuture<'_, Result<(), SpeechError>> {
-        // WinRT has no language setting; a language is set by picking a voice that speaks it.
         let answer = match voice_for_language(tag) {
             Ok(Some(voice)) => {
                 lock().settings.voice = Some(voice);
@@ -786,7 +688,6 @@ impl Backend for NativeBackend {
     }
 
     fn set_silence(&self, _ms: u32) -> BackendFuture<'_, Result<(), SpeechError>> {
-        // Windows offers no leading-silence control; AppendedSilence is trailing and fixed.
         Box::pin(ready(Ok(())))
     }
 }
@@ -878,8 +779,6 @@ mod tests {
 
     #[test]
     fn a_stop_takes_the_whole_waiting_queue_in_order() {
-        // A starter holds its utterance while it renders: the route below leaves that one to
-        // the starter itself and still empties the waiting queue, first in, first out.
         let mut inner = inner_of(&[5, 9]);
         inner.starting = true;
         let (running, waiting) = take_stopped(&mut inner);

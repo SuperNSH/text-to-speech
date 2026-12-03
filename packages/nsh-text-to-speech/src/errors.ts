@@ -1,4 +1,3 @@
-/** The codes a speech rejection carries. Apps match on `code`. */
 export type SpeechErrorCode =
   | "ERR_TTS_NOT_AVAILABLE"
   | "ERR_TTS_ENGINE_MISSING"
@@ -12,7 +11,6 @@ export type SpeechErrorCode =
   | "ERR_TTS_SYNTHESIS_FAILED"
   | "ERR_TTS_BACKEND";
 
-/** Same wording as the Rust crate's messages. None holds the reason text. */
 const MESSAGES: Record<SpeechErrorCode, string> = {
   ERR_TTS_NOT_AVAILABLE: "Speech is not available on this device or platform. Offer a visible fallback.",
   ERR_TTS_ENGINE_MISSING: "No text-to-speech engine is installed. Install one, then try again.",
@@ -29,7 +27,6 @@ const MESSAGES: Record<SpeechErrorCode, string> = {
 
 const KNOWN = new Set<string>(Object.keys(MESSAGES));
 
-/** A rejection of the speech API. `code` is the stable name; `status` is the platform's own. */
 export class SpeechError extends Error {
   readonly code: SpeechErrorCode;
   readonly status?: number;
@@ -42,17 +39,10 @@ export class SpeechError extends Error {
   }
 }
 
-/** The error for a known code. */
 export function speechError(code: SpeechErrorCode): SpeechError {
   return new SpeechError(code);
 }
 
-/**
- * Turns whatever the native side or a backend threw into a coded `SpeechError`. A native
- * rejection carries its `code`, and a host's rejection carries `ERR_NSH_HOST_ERROR` with the
- * code first in its message, as `ERR_TTS_CANCELLED: text`. Anything unknown is a backend
- * failure.
- */
 export function asSpeechError(error: unknown): SpeechError {
   if (error instanceof SpeechError) return error;
   const raw = (error ?? {}) as { code?: unknown; message?: unknown; status?: unknown };

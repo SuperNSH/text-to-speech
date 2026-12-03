@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Installs the packaged crate (target/package, from `publish-crates.sh verify`) in a blank app with
-# `nsh add` and type-checks an import of it, as `nsh add nsh-text-to-speech` will once it is on crates.io.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

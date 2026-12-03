@@ -6,11 +6,6 @@ import type { Engine, UtteranceEvent, UtteranceId, UtteranceKind, Voice } from "
 const TERMINAL: ReadonlySet<string> = new Set(["finish", "cancel", "error"]);
 const EARLY_CAPACITY = 32;
 
-/**
- * Adds `raw` to the early events: ones that arrived before their `speak` call registered a sink.
- * Over capacity only a non-terminal rotates out — a dropped terminal would hang an awaited
- * `speak`, which settles on that very event.
- */
 export function bufferEarly(early: NativeUtteranceEvent[], raw: NativeUtteranceEvent): void {
   early.push(raw);
   if (early.length > EARLY_CAPACITY) {
@@ -19,10 +14,6 @@ export function bufferEarly(early: NativeUtteranceEvent[], raw: NativeUtteranceE
   }
 }
 
-/**
- * Takes the events held for `id` out of `early`, in arrival order, and reports whether they
- * ended the utterance: the sink goes then, as the live path's terminal does.
- */
 export function takeHeld(
   early: NativeUtteranceEvent[],
   id: UtteranceId,
@@ -46,10 +37,6 @@ function toEvent(raw: NativeUtteranceEvent): UtteranceEvent | null {
   return kind === null ? null : { utteranceId: raw.utteranceId, kind };
 }
 
-/**
- * The Rust crate's speech (`nsh-text-to-speech/native`). The app or package must list the crate
- * under `"rust"` in `nsh.json`; importing this module without it fails the bundle.
- */
 export function rustBackend(): SpeechBackend {
   return new RustBackend();
 }
@@ -57,7 +44,6 @@ export function rustBackend(): SpeechBackend {
 class RustBackend implements SpeechBackend {
   private readonly native: NativeSpeech;
   private readonly sinks = new Map<UtteranceId, (event: UtteranceEvent) => void>();
-  // The platform's start can beat speak's own promise; held here until its sink registers.
   private readonly early: NativeUtteranceEvent[] = [];
 
   constructor() {
@@ -73,7 +59,6 @@ class RustBackend implements SpeechBackend {
     return this.settle(() => this.native.init());
   }
 
-  // The native class has no probe: its constructor is the check, and it threw where speech cannot run.
   isAvailable(): Promise<boolean> {
     return Promise.resolve(true);
   }
@@ -87,7 +72,6 @@ class RustBackend implements SpeechBackend {
         const event = toEvent(raw);
         if (event !== null) onEvent(event);
       }
-      // A terminal arrived early: the sink goes now, as receive()'s direct path does.
       if (ended) this.sinks.delete(id);
       return id;
     });

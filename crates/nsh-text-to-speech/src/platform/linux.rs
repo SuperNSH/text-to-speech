@@ -1,18 +1,3 @@
-//! Linux: Speech Dispatcher over SSIP, one connection the process shares.
-//!
-//! speechd answers through notifications on the same socket as command replies, so a dedicated
-//! thread owns the connection: it runs each command and, between commands, reads the running
-//! utterance's events into its `EventSink`. Connecting fails with `NotAvailable` — speechd is
-//! not running. Voices are the output module's synthesis voices; SSIP cannot hand back audio
-//! bytes, so `synthesize` reports `NotAvailable`.
-//!
-//! Queue order: an interrupting `speak` uses SSIP `STOP`, which ends only the running
-//! utterance and keeps the queue, and the new utterance joins behind whatever was already
-//! queued — it does not leap the queue as the fake backend has it, because SSIP has no command
-//! that starts one message before another while keeping both, and a higher priority would make
-//! the interrupting utterance unpausable. `stop` uses `CANCEL`, which the protocol defines as
-//! `STOP` except it "stops as yet unspoken output messages as well": this client's whole queue.
-
 use std::{
     collections::{HashMap, VecDeque},
     future::ready,
@@ -44,21 +29,11 @@ use crate::{
     options::{Engine, UtteranceEvent, UtteranceEventKind, Voice},
 };
 
-/// How long one socket read waits before the thread checks for commands again.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
-/// A read that times out is retried this often, about a second, before a command gives up.
 const RECEIVE_RETRIES: usize = 100;
-/// How long the thread waits for a command before reading the socket for events.
 const COMMAND_POLL: Duration = Duration::from_millis(1);
-/// Every call resolves within this, even when speechd wedges mid-command.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a begun utterance may run from its last begin or resume before it fails.
-/// speechd reports no progress mid-utterance, so nothing shorter can tell a long read
-/// from a wedged output module; an hour bounds the wedge while outlasting real reading.
 const UTTERANCE_LIMIT: Duration = Duration::from_secs(60 * 60);
-/// How long speechd may answer nothing — no reply, no refusal, no notification —
-/// before utterances still waiting to begin or resume fail. Any answer restarts it,
-/// so a busy queue never fails a waiting utterance; a day outlasts any honest pause.
 const SILENCE_LIMIT: Duration = Duration::from_secs(60 * 60 * 24);
 
 pub(crate) struct NativeBackend;
@@ -72,7 +47,6 @@ impl Backend for NativeBackend {
         Box::pin(async {
             match session().await {
                 Ok(_) => Ok(true),
-                // Speechd being absent is the honest "no", not a failure of the query.
                 Err(error) if error.kind() == ErrorKind::NotAvailable => Ok(false),
                 Err(error) => Err(error),
             }
@@ -114,7 +88,6 @@ impl Backend for NativeBackend {
     }
 
     fn synthesize(&self, _text: &str) -> BackendFuture<'_, Result<Vec<u8>, SpeechError>> {
-        // SSIP speaks through the daemon's own audio output; no command returns bytes.
         Box::pin(ready(Err(SpeechError::new(ErrorKind::NotAvailable))))
     }
 
@@ -132,7 +105,6 @@ impl Backend for NativeBackend {
 
     fn languages(&self) -> BackendFuture<'_, Result<Vec<String>, SpeechError>> {
         Box::pin(async {
-            // speechd has no LIST LANGUAGES; the voices carry the languages there are.
             let voices = call(|reply| Command::Voices { reply }, reply_voices).await?;
             Ok(languages_of(&voices))
         })
@@ -183,13 +155,10 @@ impl Backend for NativeBackend {
     }
 
     fn set_silence(&self, _ms: u32) -> BackendFuture<'_, Result<(), SpeechError>> {
-        // speechd has no leading-silence parameter; accepted so the settings surface stays uniform.
         Box::pin(ready(Ok(())))
     }
 }
 
-/// Runs `make`'s command and decodes its one answer, bounded by `CALL_TIMEOUT` whatever speechd
-/// does: the thread's reply, its death, or the clock all resolve the call exactly once.
 async fn call<T: Send + 'static>(
     make: impl FnOnce(ReplySlot) -> Command,
     decode: fn(Reply) -> Result<T, SpeechError>,
@@ -234,15 +203,12 @@ fn reply_voices(reply: Reply) -> Result<Vec<Voice>, SpeechError> {
     }
 }
 
-/// The handle the futures share: a mailbox to the thread that owns the connection, and the
-/// flag the thread clears on its way out.
 struct Link {
     id: u64,
     commands: mpsc::Sender<Command>,
     alive: Arc<AtomicBool>,
 }
 
-/// The process's speechd link, once connected; cleared when its thread ends.
 static LINK: LazyLock<Mutex<Option<Arc<Link>>>> = LazyLock::new(|| Mutex::new(None));
 static NEXT_LINK_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -250,15 +216,11 @@ fn lock_link() -> MutexGuard<'static, Option<Arc<Link>>> {
     LINK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The process's speechd link, connecting on first use. A link whose thread already ended is
-/// dropped from the registry so this call reconnects; a concurrent connect that wins the
-/// registry makes the loser's thread idle out; a failed connect leaves the slot empty.
 async fn session() -> Result<Arc<Link>, SpeechError> {
     if let Some(link) = lock_link().clone() {
         if link.alive.load(Ordering::Acquire) {
             return Ok(link);
         }
-        // Its thread ended; clear that link only, so one installed meanwhile survives.
         let mut current = lock_link();
         if current
             .as_ref()
@@ -286,14 +248,12 @@ async fn session() -> Result<Arc<Link>, SpeechError> {
     match timeout(CALL_TIMEOUT, connected).await {
         Ok(Ok(Ok(()))) => {}
         Ok(Ok(Err(error))) => return Err(error),
-        // The thread died before answering, or the handshake outstayed the call bound.
         Ok(Err(_)) | Err(_) => return Err(SpeechError::new(ErrorKind::Backend)),
     }
     let mut current = lock_link();
     if let Some(installed) = current.as_ref() {
         return Ok(Arc::clone(installed));
     }
-    // Rechecked under the lock: the thread may have ended while this call held the door.
     if !link.alive.load(Ordering::Acquire) {
         return Err(SpeechError::new(ErrorKind::Backend));
     }
@@ -301,8 +261,6 @@ async fn session() -> Result<Arc<Link>, SpeechError> {
     Ok(link)
 }
 
-/// Removes the registry entry when this thread's link is the installed one, so the next call
-/// reconnects instead of mailing a dead thread.
 fn deregister(link_id: u64) {
     let mut current = lock_link();
     if current.as_ref().is_some_and(|link| link.id == link_id) {
@@ -310,9 +268,6 @@ fn deregister(link_id: u64) {
     }
 }
 
-/// Owns the connection: connects, then serves commands and reads events until either side ends.
-/// Whatever ends the service — error, disconnect, panic — every sink settles and the registry
-/// entry goes, so no call waits on a dead link.
 fn run(
     mailbox: Receiver<Command>,
     ready: oneshot::Sender<Result<(), SpeechError>>,
@@ -327,10 +282,8 @@ fn run(
         }
     };
     if ready.send(Ok(())).is_err() {
-        return; // The caller left before the handshake answered.
+        return;
     }
-    // ssip-client-async's receive panics on a status code it does not enumerate; the cleanup
-    // below still runs, keeping the backend's never-hangs promise.
     let _ = panic::catch_unwind(AssertUnwindSafe(|| serve(&mut session, &mailbox)));
     session.fail_all();
     alive.store(false, Ordering::Release);
@@ -357,13 +310,11 @@ fn serve(session: &mut Session, mailbox: &Receiver<Command>) {
     }
 }
 
-/// Connects to speechd and runs its opening handshake: a name, a pausable priority, notifications.
 fn connect() -> Result<Session, SpeechError> {
     let mut session = Session::new(
         Builder::new()
             .timeout(POLL_INTERVAL)
             .build()
-            // A missing or refusing socket is speechd not running, not a failure to speak.
             .map_err(|_| SpeechError::new(ErrorKind::NotAvailable))?,
     );
     let setup = [
@@ -372,8 +323,6 @@ fn connect() -> Result<Session, SpeechError> {
             "nsh-text-to-speech",
             "speech",
         )),
-        // Priority Text queues first in, first out and stays pausable; ssip 0.5.0's Progress
-        // serializes as "important", which resists pausing.
         Request::SetPriority(Priority::Text),
         Request::SetNotification(NotificationType::Begin, true),
         Request::SetNotification(NotificationType::End, true),
@@ -389,7 +338,6 @@ fn connect() -> Result<Session, SpeechError> {
     Ok(session)
 }
 
-/// One call the futures make, answered once through the channel inside.
 enum Command {
     Speak {
         text: String,
@@ -434,10 +382,8 @@ enum Command {
     },
 }
 
-/// Where a command's answer goes; the thread sends exactly once.
 type ReplySlot = oneshot::Sender<Result<Reply, SpeechError>>;
 
-/// A command's answer.
 enum Reply {
     Id(u64),
     Done,
@@ -445,15 +391,12 @@ enum Reply {
     Voices(Vec<Voice>),
 }
 
-/// A command's answer, and whether the connection can take another.
 struct Outcome {
     answer: Result<Reply, SpeechError>,
     alive: bool,
 }
 
 impl Outcome {
-    /// A wire result that ends a command: speechd's refusal answers with `map` and the session
-    /// lives on; a broken connection answers `Backend` and ends the session.
     fn from_wire(result: Result<(), ClientError>, map: fn(&ClientError) -> SpeechError) -> Self {
         match result {
             Ok(()) => Self {
@@ -479,26 +422,17 @@ fn broken(error: SpeechError) -> Outcome {
     }
 }
 
-/// An utterance's sink, and which clock bounds its patience with speechd.
 struct AwaitingSink {
     sink: EventSink,
     patience: Patience,
 }
 
-/// What a sink waits on. `Waiting` covers queued and paused utterances alike: neither
-/// is speaking, so only silence counts against them, never time passing.
 #[derive(Clone, Copy)]
 enum Patience {
-    /// The instant past which the utterance's speaking, since its last begin or
-    /// resume, has run too long.
     Speaking(Instant),
-    /// Bounded by silence since the session's last answer.
     Waiting,
 }
 
-/// The deadline past which a sink fails itself: a begun utterance at its own limit
-/// since its last begin or resume — activity elsewhere must not stretch a wedged
-/// speak — a waiting one a day past the session's last answer.
 fn sink_deadline(patience: Patience, last_activity: Instant) -> Instant {
     match patience {
         Patience::Speaking(expires) => expires,
@@ -506,18 +440,13 @@ fn sink_deadline(patience: Patience, last_activity: Instant) -> Instant {
     }
 }
 
-/// The utterance lifecycle of one connection, and the sinks awaiting each utterance's events.
 struct Session {
     client: Client<UnixStream>,
-    /// Submitted to speechd, not yet begun, oldest first.
     queued: VecDeque<u64>,
     active: Option<u64>,
     speaking: bool,
     paused: bool,
-    /// When speechd last answered: a notification, a reply or a refusal. Waiting sinks
-    /// are bounded by silence since this instant.
     last_activity: Instant,
-    /// Each utterance's sink, until its terminal event.
     sinks: HashMap<u64, AwaitingSink>,
 }
 
@@ -534,7 +463,6 @@ impl Session {
         }
     }
 
-    /// Runs one command, answering its caller once. `false` when the connection is broken.
     fn execute(&mut self, command: Command) -> bool {
         let (reply, outcome) = match command {
             Command::Speak {
@@ -573,13 +501,10 @@ impl Session {
         outcome.alive
     }
 
-    /// Whether an utterance is being spoken, now or queued.
     fn is_speaking(&self) -> bool {
         self.speaking || self.active.is_some() || !self.queued.is_empty()
     }
 
-    /// Submits `text`, stopping the running utterance first when `interrupt`; whatever else is
-    /// queued stays ahead of it, first in, first out.
     fn speak(&mut self, text: &str, interrupt: bool, sink: EventSink) -> Outcome {
         if interrupt {
             let outcome = self.stop_last();
@@ -610,19 +535,14 @@ impl Session {
         }
     }
 
-    /// Submits `text` to speechd and returns the message id it reports.
     fn submit(&mut self, text: &str) -> Result<u64, ClientError> {
         self.client.send(Request::Speak)?;
-        self.receive_answer()?; // Consumes the 230 OK RECEIVING DATA that precedes the text.
+        self.receive_answer()?;
         self.client.send_lines(&data_lines(text))?;
         self.message_id()
     }
 
-    /// Stops the running utterance with SSIP `STOP` — the queue is kept and plays next, as an
-    /// interrupt needs. The stopped utterance's sink is answered here already; the `cancel`
-    /// speechd fires for it finds no sink and only tidies the lifecycle.
     fn stop_last(&mut self) -> Outcome {
-        // Nothing submitted and nothing paused means nothing can be running.
         if !self.is_speaking() && !self.paused {
             return Outcome {
                 answer: Ok(Reply::Done),
@@ -641,11 +561,7 @@ impl Session {
         outcome
     }
 
-    /// `stop`: the running utterance and the whole queue are cancelled over SSIP. Every held
-    /// sink settles here, the running one first, then the queue in order; the `cancel`
-    /// notifications speechd fires for them find no sink and only tidy the lifecycle.
     fn stop_running(&mut self) -> Outcome {
-        // Nothing submitted and nothing paused means nothing can be running.
         if !self.is_speaking() && !self.paused {
             return Outcome {
                 answer: Ok(Reply::Done),
@@ -656,7 +572,6 @@ impl Session {
         if outcome.alive && outcome.answer.is_ok() {
             self.speaking = false;
             self.paused = false;
-            // Collected first: the drained iterator would hold `self` across `fire`.
             let cancelled: Vec<_> = self
                 .active
                 .take()
@@ -723,8 +638,6 @@ impl Session {
         Outcome::from_wire(self.command(request), map_client_error)
     }
 
-    /// The voices the current output module lists; any other answer has desynchronized the
-    /// protocol, so the session ends instead of guessing.
     fn voices(&mut self) -> Outcome {
         match self.request(Request::ListSynthesisVoices) {
             Ok(Response::VoicesListSent(listed)) => Outcome {
@@ -740,8 +653,6 @@ impl Session {
         }
     }
 
-    /// Sets the voice of later utterances. The module is asked which voices exist first, so an
-    /// unknown name is refused without touching the synthesizer.
     fn set_voice(&mut self, id: &str) -> Outcome {
         let listed = match self.request(Request::ListSynthesisVoices) {
             Ok(Response::VoicesListSent(listed)) => listed,
@@ -769,18 +680,15 @@ impl Session {
         )
     }
 
-    /// Sends one request and waits for its answer.
     fn command(&mut self, request: Request) -> Result<(), ClientError> {
         self.request(request).map(|_| ())
     }
 
-    /// Sends one request and returns its answer, applying events met on the way.
     fn request(&mut self, request: Request) -> Result<Response, ClientError> {
         self.client.send(request)?;
         self.receive_answer()
     }
 
-    /// Receives until a non-notification answer, applying any event met on the way.
     fn receive_answer(&mut self) -> Result<Response, ClientError> {
         for _ in 0..RECEIVE_RETRIES {
             match self.client.receive() {
@@ -793,7 +701,6 @@ impl Session {
                 },
                 Err(ClientError::Io(error)) if is_timeout(&error) => {}
                 Err(error) => {
-                    // A refusal answers too; a dead connection fails everything regardless.
                     self.last_activity = Instant::now();
                     return Err(error);
                 }
@@ -802,8 +709,6 @@ impl Session {
         Err(timeout_error())
     }
 
-    /// Reads the message id speechd reports with 225, applying any notification that came first
-    /// and is known, from lifecycle order, to belong to this client.
     fn message_id(&mut self) -> Result<u64, ClientError> {
         for _ in 0..RECEIVE_RETRIES {
             match self.client.receive_lines(OK_MESSAGE_QUEUED) {
@@ -826,16 +731,13 @@ impl Session {
         Err(timeout_error())
     }
 
-    /// Routes one answer read while idle: an event for its utterance, anything else unexpected.
     fn notify(&mut self, response: Response) {
         if let Some((notification, id)) = notification_of(&response) {
             self.apply(notification, id);
         }
     }
 
-    /// Applies one notification to the lifecycle and fires its event, if our model has one.
     fn apply(&mut self, notification: Notification, id: u64) {
-        // Any notification is speechd alive: restart the silence clock waiting sinks run on.
         self.last_activity = Instant::now();
         match notification {
             Notification::Begin => {
@@ -874,22 +776,18 @@ impl Session {
         }
     }
 
-    /// Bounds a sink by its utterance's own speaking: it began or resumed, so it is
-    /// legitimately speaking, and only a later begin or resume extends it.
     fn speaking_patience(&mut self, id: u64) {
         if let Some(awaiting) = self.sinks.get_mut(&id) {
             awaiting.patience = Patience::Speaking(Instant::now() + UTTERANCE_LIMIT);
         }
     }
 
-    /// Bounds a sink by the session's silence: paused is waiting, not speaking.
     fn waiting_patience(&mut self, id: u64) {
         if let Some(awaiting) = self.sinks.get_mut(&id) {
             awaiting.patience = Patience::Waiting;
         }
     }
 
-    /// Fires one event into its utterance's sink, dropping the sink when it is terminal.
     fn fire(&mut self, id: u64, kind: UtteranceEventKind) {
         let terminal = matches!(
             kind,
@@ -910,9 +808,6 @@ impl Session {
         }
     }
 
-    /// Fails the sinks past their deadline — a begun utterance whose terminal notification
-    /// never came, or a waiting one after the session fell silent — so no awaited speak
-    /// outlives either bound; a late notification for one only tidies the lifecycle.
     fn expire(&mut self) {
         let now = Instant::now();
         let expired: Vec<u64> = self
@@ -937,7 +832,6 @@ impl Session {
         }
     }
 
-    /// Ends every pending utterance with an error event: the connection is gone.
     fn fail_all(&mut self) {
         self.queued.clear();
         self.active = None;
@@ -952,7 +846,6 @@ impl Session {
     }
 }
 
-/// A speechd notification, stripped of its wire shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Notification {
     Begin,
@@ -962,8 +855,6 @@ enum Notification {
     Resume,
 }
 
-/// The notification a response carries, with the utterance id it names; `None` for every other
-/// response and for an id speechd did not make a number.
 fn notification_of(response: &Response) -> Option<(Notification, u64)> {
     let (notification, id) = match response {
         Response::EventBegin(id) => (Notification::Begin, id),
@@ -977,7 +868,6 @@ fn notification_of(response: &Response) -> Option<(Notification, u64)> {
     Some((notification, id))
 }
 
-/// The event kind our model has for a notification; pause and resume change state, not events.
 fn event_kind(notification: Notification) -> Option<UtteranceEventKind> {
     match notification {
         Notification::Begin => Some(UtteranceEventKind::Start),
@@ -987,9 +877,6 @@ fn event_kind(notification: Notification) -> Option<UtteranceEventKind> {
     }
 }
 
-/// Attributes a notification that `receive_lines` swallowed whole, leaving only its status code:
-/// at a single priority the front of the queue is the next to begin and the active utterance the
-/// one that ends, pauses or resumes; a cancel falls back to the queue's front.
 fn infer_event(queued: &[u64], active: Option<u64>, code: u16) -> Option<(Notification, u64)> {
     match code {
         EVENT_BEGIN => queued.first().map(|id| (Notification::Begin, *id)),
@@ -1003,14 +890,10 @@ fn infer_event(queued: &[u64], active: Option<u64>, code: u16) -> Option<(Notifi
     }
 }
 
-/// Whether a status code is one of the five lifecycle notifications, which can arrive in place
-/// of an awaited reply. Index marks are excluded: never requested, and unattributable.
 fn is_event_code(code: u16) -> bool {
     (EVENT_BEGIN..=EVENT_RESUMED).contains(&code)
 }
 
-/// SET LANGUAGE's SSIP refusal: 302 names the language itself, anything else is speechd's own
-/// failure.
 fn map_language_error(error: &ClientError) -> SpeechError {
     match error {
         ClientError::Ssip(status) if status.code == ERR_COULDNT_SET_LANGUAGE => {
@@ -1020,8 +903,6 @@ fn map_language_error(error: &ClientError) -> SpeechError {
     }
 }
 
-/// SET SYNTHESIS_VOICE's SSIP refusal: 309 names the voice, anything else is speechd's own
-/// failure.
 fn map_voice_error(error: &ClientError) -> SpeechError {
     match error {
         ClientError::Ssip(status) if status.code == ERR_COULDNT_SET_VOICE => {
@@ -1031,15 +912,12 @@ fn map_voice_error(error: &ClientError) -> SpeechError {
     }
 }
 
-/// An answer whose shape does not fit its request; the session restarts rather than guess what
-/// speechd meant.
 fn unexpected_reply() -> SpeechError {
     map_client_error(&ClientError::invalid_data(
         "an answer that does not fit its request",
     ))
 }
 
-/// A client fault becomes `Backend`, carrying speechd's own status code when it gave one.
 fn map_client_error(error: &ClientError) -> SpeechError {
     let status = match error {
         ClientError::Ssip(status) => Some(i64::from(status.code)),
@@ -1052,7 +930,6 @@ fn map_client_error(error: &ClientError) -> SpeechError {
     )
 }
 
-/// Whether an error ends the connection: every fault but a read that merely timed out.
 fn is_broken(error: &ClientError) -> bool {
     matches!(error, ClientError::Io(error) if !is_timeout(error))
 }
@@ -1071,41 +948,31 @@ fn timeout_error() -> ClientError {
     ))
 }
 
-/// Maps the normalized rate 0.0..=1.0 onto SSIP's -100..=100; 0.5 is the unmodified rate.
 fn ssip_rate(rate: f32) -> i8 {
     scaled(rate * 200.0 - 100.0)
 }
 
-/// An interrupt's flow-control request: `STOP self` ends only the running message, and the
-/// queue — which the interrupter joins at its back — plays on.
 fn interrupt_request() -> Request {
     Request::Stop(MessageScope::Last)
 }
 
-/// `stop`'s flow-control request: `CANCEL self` ends the running message and, as the protocol
-/// has it, "stops as yet unspoken output messages as well".
 fn stop_request() -> Request {
     Request::Cancel(MessageScope::Last)
 }
 
-/// Maps the pitch multiplier 0.5..=2.0 around its normal 1.0, not linearly through the range:
-/// half pitch reaches SSIP's -100, double pitch its +100, and normal its 0.
 fn ssip_pitch(pitch: f32) -> i8 {
     let step = if pitch < 1.0 { 200.0 } else { 100.0 };
     scaled((pitch - 1.0) * step)
 }
 
-/// Maps the normalized volume 0.0..=1.0 onto SSIP's -100..=100, as tts-rs maps it.
 fn ssip_volume(volume: f32) -> i8 {
     scaled(volume * 200.0 - 100.0)
 }
 
-/// Rounds onto SSIP's range, clamped to its ends.
 fn scaled(value: f32) -> i8 {
     value.round().clamp(-100.0, 100.0) as i8
 }
 
-/// Doubles leading dots so no data line reads as the end-of-data marker.
 fn data_lines(text: &str) -> Vec<String> {
     text.lines()
         .map(|line| {
@@ -1118,9 +985,6 @@ fn data_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The voices speechd listed, as ours: its synthesis-voice name is the id SET takes, and every
-/// listed voice is a local, installed synthesizer. A voice with no language cannot be named, so
-/// it is left out, as tts-rs leaves it.
 fn voices_of(listed: &[SynthesisVoice]) -> Vec<Voice> {
     listed
         .iter()
@@ -1137,8 +1001,6 @@ fn voices_of(listed: &[SynthesisVoice]) -> Vec<Voice> {
         .collect()
 }
 
-/// The BCP 47 tag of a listed voice: its language, with its dialect as the region when it has
-/// one; no language, no tag.
 fn voice_language(language: Option<&str>, dialect: Option<&str>) -> Option<String> {
     let language = language?;
     Some(match dialect {
@@ -1147,7 +1009,6 @@ fn voice_language(language: Option<&str>, dialect: Option<&str>) -> Option<Strin
     })
 }
 
-/// The distinct languages of the voices, in the order speechd listed them.
 fn languages_of(voices: &[Voice]) -> Vec<String> {
     let mut languages: Vec<String> = Vec::new();
     for voice in voices {
@@ -1168,7 +1029,6 @@ mod tests {
         assert_eq!(ssip_rate(0.0), -100);
         assert_eq!(ssip_rate(0.5), 0);
         assert_eq!(ssip_rate(1.0), 100);
-        // Pitch runs through its normal, both ways: 0.75 and 1.5 are its half steps.
         assert_eq!(ssip_pitch(0.5), -100);
         assert_eq!(ssip_pitch(0.75), -50);
         assert_eq!(ssip_pitch(1.0), 0);
@@ -1181,8 +1041,6 @@ mod tests {
 
     #[test]
     fn stop_cancels_the_queue_while_an_interrupt_stops_the_running_one() {
-        // `STOP self` reaches only the message being spoken; `CANCEL self` is the one that
-        // clears this client's queue, so `stop` takes it and `interrupt` does not.
         assert_eq!(interrupt_request(), Request::Stop(MessageScope::Last));
         assert_eq!(stop_request(), Request::Cancel(MessageScope::Last));
         assert_eq!(MessageScope::Last.to_string(), "self");
@@ -1190,7 +1048,6 @@ mod tests {
 
     #[test]
     fn settings_past_the_range_clamp_to_the_ssip_ends() {
-        // Speech checks ranges first; the clamp keeps a stray value inside SSIP's own bounds.
         assert_eq!(ssip_rate(1.5), 100);
         assert_eq!(ssip_rate(-1.0), -100);
         assert_eq!(ssip_pitch(3.0), 100);
@@ -1319,7 +1176,7 @@ mod tests {
             SynthesisVoice::new("Nameless", None, Some("BR")),
         ];
         let voices = voices_of(&listed);
-        assert_eq!(voices.len(), 2); // A voice with no language cannot be named.
+        assert_eq!(voices.len(), 2);
         assert_eq!(
             voices[0],
             Voice {
@@ -1371,8 +1228,6 @@ mod tests {
 
     #[test]
     fn waiting_sink_survives_activity() {
-        // Two hours of live speech past the utterance limit: the answers speechd gave
-        // in between restart the silence clock, so the queued sink's deadline holds.
         let submitted = Instant::now();
         let last_activity = submitted + UTTERANCE_LIMIT + Duration::from_secs(60 * 60);
         assert!(sink_deadline(Patience::Waiting, last_activity) > submitted + SILENCE_LIMIT);
@@ -1380,8 +1235,6 @@ mod tests {
 
     #[test]
     fn waiting_sink_expires_on_silence() {
-        // A day after speechd's last answer the waiting sink is at its deadline; a
-        // healthy session never goes that long without answering something.
         let last_activity = Instant::now();
         assert_eq!(
             sink_deadline(Patience::Waiting, last_activity),
@@ -1391,8 +1244,6 @@ mod tests {
 
     #[test]
     fn speaking_deadline_ignores_session_activity() {
-        // A begun utterance answers only to its own begin or resume: replies to other
-        // calls must not stretch a wedged speak past the utterance limit.
         let expires = Instant::now() + UTTERANCE_LIMIT;
         let last_activity = expires + SILENCE_LIMIT;
         assert_eq!(

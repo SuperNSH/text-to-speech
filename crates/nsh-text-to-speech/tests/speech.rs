@@ -1,6 +1,3 @@
-//! `Speech` through the fake backend: one completion per call, the queue, cancellation, the
-//! settings' limits and the stable error codes.
-
 use std::{
     future::{Future, ready},
     sync::{Arc, Mutex},
@@ -17,13 +14,11 @@ fn run<F: Future>(future: F) -> F::Output {
         .build()
         .unwrap()
         .block_on(async {
-            // Backend futures are not Send, so concurrent calls spawn on the local set.
             let local = tokio::task::LocalSet::new();
             local.run_until(future).await
         })
 }
 
-/// Yields until `ready` holds, so a spawned call has reached its utterance.
 async fn settle(ready: impl Fn() -> bool) {
     for _ in 0..1000 {
         if ready() {
@@ -39,7 +34,6 @@ fn speech_with_fake() -> (Speech, FakeBackend) {
     (Speech::with_backend(Box::new(fake.clone())), fake)
 }
 
-/// Collects the events the handler receives.
 fn collector(speech: &Speech) -> Arc<Mutex<Vec<UtteranceEvent>>> {
     let events: Arc<Mutex<Vec<UtteranceEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&events);
@@ -72,7 +66,6 @@ fn speaks_and_finishes_once() {
 
         assert!(fake.finish_utterance());
         assert!(!speech.is_speaking().await.unwrap());
-        // A second finish has nothing to settle: the utterance finished exactly once.
         assert!(!fake.finish_utterance());
 
         let events = events.lock().unwrap();
@@ -110,7 +103,6 @@ fn speak_rejects_oversize_text() {
         assert_eq!(error.kind(), ErrorKind::InvalidArgument);
         assert_eq!(fake.speaks(), 0);
 
-        // The limit itself still speaks: it rejects only what runs past it.
         let id = speech.speak(&"a".repeat(10), true).await.unwrap();
         assert_eq!(id, 1);
         assert!(fake.finish_utterance());
@@ -128,7 +120,6 @@ fn speak_queues_while_speaking() {
         assert_eq!(fake.queued(), 1);
         assert!(speech.is_speaking().await.unwrap());
 
-        // The first utterance finishing starts the queued one, in order.
         assert!(fake.finish_utterance());
         assert_eq!(fake.pending_id(), Some(2));
         assert!(fake.finish_utterance());
@@ -248,7 +239,6 @@ fn stop_clears_the_queue() {
                 .cloned()
                 .collect::<Vec<_>>();
             assert_eq!(kinds(&first), ["start", "cancel"]);
-            // The queued utterance never started: one cancel event and nothing else.
             assert_eq!(kinds(&second), ["cancel"]);
         }
         assert_eq!(fake.pending_id(), None);
@@ -361,7 +351,6 @@ fn unknown_language_reports_unavailable() {
 
         assert!(!speech.is_language_available("xx-XX").await);
         assert!(speech.is_language_available("en-US").await);
-        // Tags match as BCP 47 does: the case does not matter.
         assert!(speech.is_language_available("en-us").await);
 
         speech.set_language("en-US").await.unwrap();
@@ -388,7 +377,6 @@ fn uninstalled_voice_reports_voice_not_found() {
         assert_eq!(error.kind(), ErrorKind::VoiceNotFound);
         assert_eq!(fake.last_voice(), None);
 
-        // An installed voice still passes.
         speech.set_voice("fake-voice").await.unwrap();
         assert_eq!(fake.last_voice().as_deref(), Some("fake-voice"));
     });
@@ -446,7 +434,6 @@ fn concurrent_synthesize_reports_busy() {
         fake.release_synthesize();
         let bytes = held.await.unwrap().unwrap();
         assert!(!bytes.is_empty());
-        // The gate is free again once the first call answered.
         assert!(speech.synthesize("third text").await.is_ok());
     });
 }
@@ -496,7 +483,6 @@ fn set_silence_reaches_backend() {
     run(async {
         speech.set_silence(250).await.unwrap();
         assert_eq!(fake.last_silence(), Some(250));
-        // 0 means no leading silence at all, not an error.
         speech.set_silence(0).await.unwrap();
         assert_eq!(fake.last_silence(), Some(0));
     });
@@ -540,10 +526,8 @@ fn error_codes_are_stable_and_unique() {
 fn missing_voice_list_is_empty() {
     let (speech, fake) = speech_with_fake();
     run(async {
-        // An empty configured list reads as an empty one.
         fake.set_voices(Ok(Vec::new()));
         assert!(speech.voices().await.is_empty());
-        // So does a list the platform failed to give: a lenient read, not a fault.
         fake.set_voices(Err(SpeechError::new(ErrorKind::Backend).with_status(500)));
         assert!(speech.voices().await.is_empty());
     });
@@ -558,7 +542,6 @@ fn a_speak_that_fails_to_start_reports_its_error() {
         let error = speech.speak("Hello", true).await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Backend);
         assert_eq!(error.status(), Some(-9));
-        // Nothing started and nothing was left speaking; the next speak is a clean one.
         assert_eq!(fake.pending_id(), None);
         assert!(events.lock().unwrap().is_empty());
         assert!(speech.speak("Hello", true).await.is_ok());
@@ -582,7 +565,6 @@ fn awaited_speak_resolves_once_on_error() {
         let error = call.await.unwrap().unwrap_err();
         assert_eq!(error.kind(), ErrorKind::SynthesisFailed);
         assert_eq!(error.code(), "ERR_TTS_SYNTHESIS_FAILED");
-        // A second answer has nothing to settle: the call resolved exactly once.
         assert!(!fake.error_utterance(SpeechError::new(ErrorKind::Backend)));
 
         let events = events.lock().unwrap();
@@ -601,7 +583,6 @@ fn cancelled_synthesize_frees_the_gate() {
         };
         settle(|| fake.synth_calls() == 1).await;
 
-        // The caller gives up on the call; dropping its future must free the gate.
         held.abort();
         let _ = held.await;
         fake.release_synthesize();
@@ -613,8 +594,6 @@ fn cancelled_synthesize_frees_the_gate() {
     });
 }
 
-/// A backend whose platform gives speak no id: `None` back, and a stamp of its own choosing
-/// on every event, so the ids never match what Speech numbered.
 #[derive(Clone)]
 struct IdLessBackend {
     sink: Arc<Mutex<Option<EventSink>>>,
@@ -627,7 +606,6 @@ impl IdLessBackend {
         }
     }
 
-    /// Ends the running utterance, stamped as the platform chose.
     fn finish_with(&self, id: u64) -> bool {
         let sink = self.sink.lock().unwrap().take();
         sink.map(|sink| {
@@ -729,11 +707,9 @@ fn a_backend_without_ids_reports_one_id() {
     let backend = IdLessBackend::new();
     let speech = Speech::with_backend(Box::new(backend.clone()));
     run(async {
-        // Unawaited: the id Speech numbered, not the platform's stamp.
         assert_eq!(speech.speak("one", false).await.unwrap(), 1);
         assert!(backend.finish_with(999));
 
-        // Awaited: the same numbering, whatever the platform stamped on its finish.
         speech.await_speak_completion(true);
         let call = {
             let speech = speech.clone();
@@ -780,7 +756,6 @@ fn engines_report_what_the_device_has() {
         };
         fake.set_engines(Ok(vec![other.clone()]));
         assert_eq!(speech.engines().await, vec![other]);
-        // A list the platform failed to give is an empty one, not a fault.
         fake.set_engines(Err(SpeechError::new(ErrorKind::Backend)));
         assert!(speech.engines().await.is_empty());
     });
@@ -811,7 +786,6 @@ fn the_fake_records_what_reached_it() {
         speech.speak("Hello", true).await.unwrap();
         assert_eq!(fake.last_text().as_deref(), Some("Hello"));
         assert_eq!(fake.last_interrupt(), Some(true));
-        // A second utterance while one runs queues instead of interrupting.
         speech.speak("Again", false).await.unwrap();
         assert_eq!(fake.last_interrupt(), Some(false));
     });
@@ -828,7 +802,6 @@ fn languages_list_what_the_device_offers() {
     let (speech, _fake) = speech_with_fake();
     run(async {
         assert_eq!(speech.languages().await, ["en-US", "en-GB"]);
-        // BCP 47 tags match whatever their case.
         assert!(speech.is_language_available("EN-gb").await);
         assert!(!speech.is_language_available("fr-FR").await);
     });
@@ -842,7 +815,6 @@ fn language_matching_ignores_case() {
         assert!(speech.is_language_available("en-US").await);
         assert!(speech.is_language_available("en-us").await);
         assert!(speech.is_language_available("EN-us").await);
-        // An unlisted tag stays unavailable, whatever its case.
         assert!(!speech.is_language_available("de-DE").await);
     });
 }
@@ -860,7 +832,6 @@ fn max_speech_input_length_reports_the_limit_or_none() {
 #[test]
 #[cfg(target_vendor = "apple")]
 fn speech_new_takes_the_platform_backend() {
-    // Construction asks the platform for its backend and nothing else; no audio.
     assert!(Speech::new().is_ok());
 }
 
@@ -875,7 +846,6 @@ fn pause_and_resume_report_a_failing_platform() {
             (error.kind(), error.status()),
             (ErrorKind::Backend, Some(6))
         );
-        // The failed pause left nothing paused.
         let unpaused = speech.resume().await.unwrap_err();
         assert_eq!(unpaused.kind(), ErrorKind::NotSpeaking);
 
@@ -884,7 +854,6 @@ fn pause_and_resume_report_a_failing_platform() {
         fake.set_resume(Err(SpeechError::new(ErrorKind::SynthesisFailed)));
         let error = speech.resume().await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::SynthesisFailed);
-        // The failed resume leaves the utterance paused, ready to try again.
         fake.set_resume(Ok(()));
         speech.resume().await.unwrap();
     });
@@ -894,7 +863,6 @@ fn pause_and_resume_report_a_failing_platform() {
 fn releasing_an_unheld_synthesize_is_a_no_op() {
     let (speech, fake) = speech_with_fake();
     run(async {
-        // No hold was laid; releasing anyway neither blocks nor breaks the next answer.
         fake.release_synthesize();
         assert!(speech.synthesize("after a stray release").await.is_ok());
         assert_eq!(fake.synth_calls(), 1);
@@ -912,8 +880,6 @@ fn an_awaited_speak_settles_when_the_backend_loses_the_utterance() {
             tokio::task::spawn_local(async move { speech.speak("lost", false).await })
         };
         settle(|| backend.sink.lock().unwrap().is_some()).await;
-        // The platform drops the sink without a word of its own: the call settles with a coded
-        // fault instead of hanging.
         drop(backend.sink.lock().unwrap().take());
         let error = call.await.unwrap().unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Backend);
@@ -945,7 +911,6 @@ fn a_second_terminal_event_settles_nothing_but_still_reaches_the_handler() {
         };
         sink(finish.clone());
         assert_eq!(call.await.unwrap().unwrap(), 1);
-        // A platform that reports a second terminal settles nothing twice; the handler hears it.
         sink(finish);
         let events = events.lock().unwrap();
         assert_eq!(kinds(&events), ["finish", "finish"]);

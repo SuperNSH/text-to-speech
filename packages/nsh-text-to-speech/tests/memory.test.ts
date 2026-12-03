@@ -6,7 +6,6 @@ const VOICES: Voice[] = [
   { id: "v2", name: "Remote", language: "en-US", networkRequired: true, installed: false },
 ];
 
-/** The raw events a backend fires, before `Speech` routes them to listeners. */
 function recorder(backend: ReturnType<typeof memoryBackend>): UtteranceEvent[] {
   const seen: UtteranceEvent[] = [];
   backend.speak("Hello", true, (event) => seen.push(event));

@@ -2,32 +2,22 @@ import type { SpeechBackend } from "./backend";
 import { SpeechError, type SpeechErrorCode } from "./errors";
 import type { Engine, UtteranceEvent, UtteranceId, Voice } from "./options";
 
-/** The answers a memory backend gives. Each call answers what the config says. */
 export interface MemorySpeechConfig {
   available?: boolean;
-  /** `init` rejects with this code. */
   initError?: SpeechErrorCode;
   voices?: Voice[];
-  /** `voices` rejects with this failure instead of listing. */
   voicesError?: { code: SpeechErrorCode; status?: number };
   engines?: Engine[];
   languages?: string[];
-  /** `speak` rejects with this failure instead of speaking. */
   speakError?: { code: SpeechErrorCode; status?: number };
-  /** `synthesize` rejects with this code instead of answering bytes. */
   synthesizeError?: SpeechErrorCode;
-  /** What `synthesize` resolves with; a WAV header when left out. */
   wav?: Uint8Array;
   maxSpeechInputLength?: number;
 }
 
-/** A backend the test drives: it finishes utterances and counts what was asked. */
 export interface MemorySpeech extends SpeechBackend {
-  /** Ends the running utterance with a finish event and starts the queued one. */
   finishUtterance(): boolean;
-  /** Ends the running utterance with an error event and starts the queued one. */
   failUtterance(code: SpeechErrorCode, status?: number): boolean;
-  /** Fires a progress event on the running utterance. */
   emitProgress(location: number, length: number): boolean;
   speaks(): number;
   interrupts(): number;
@@ -49,7 +39,6 @@ interface Queued {
   onEvent: (event: UtteranceEvent) => void;
 }
 
-/** A minimal WAV header: "RIFF", a size, "WAVE" and an empty "data" chunk. */
 function wavHeader(): Uint8Array {
   const bytes = new Uint8Array(44);
   const put = (offset: number, text: string) => {
@@ -62,7 +51,6 @@ function wavHeader(): Uint8Array {
   return bytes;
 }
 
-/** A memory backend, for tests and for apps that run without an engine. */
 export function memoryBackend(config: MemorySpeechConfig = {}): MemorySpeech {
   let available = config.available ?? true;
   let voices = [...(config.voices ?? [])];
@@ -85,7 +73,6 @@ export function memoryBackend(config: MemorySpeechConfig = {}): MemorySpeech {
 
   const fire = (entry: Queued, kind: UtteranceEvent["kind"]) => entry.onEvent({ utteranceId: entry.id, kind });
   const start = (entry: Queued) => fire(entry, { type: "start" });
-  // One utterance owns the channel; what queued behind it starts when it ends.
   const advance = () => {
     current = queue.shift() ?? null;
     if (current !== null) start(current);

@@ -1,8 +1,3 @@
-//! A backend with scripted answers. Tests use it, and so can an app that runs without an engine.
-//!
-//! The queue is the backend's own, as on a platform: `interrupt` cancels the running utterance,
-//! otherwise the utterance waits. The test finishes each utterance, as the system would.
-
 use std::{
     collections::VecDeque,
     future::ready,
@@ -17,15 +12,11 @@ use crate::{
     options::{Engine, UtteranceEvent, UtteranceEventKind, UtteranceId, Voice},
 };
 
-/// A backend whose answers the test sets, and whose utterances the test finishes.
-///
-/// Clones share one state.
 #[derive(Clone)]
 pub struct FakeBackend {
     state: Arc<Mutex<FakeState>>,
 }
 
-/// One utterance the fake holds: started (pending) or waiting in its queue.
 struct Pending {
     id: UtteranceId,
     sink: EventSink,
@@ -62,15 +53,12 @@ struct FakeState {
 }
 
 impl Default for FakeBackend {
-    /// A device with an engine, an installed en-US voice and a 4000-character limit.
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl FakeBackend {
-    /// A device with one engine, an installed en-US voice, a network voice that is not installed,
-    /// and a 4000-character limit, as Android reports one.
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(FakeState {
@@ -128,62 +116,50 @@ impl FakeBackend {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sets what `init` answers.
     pub fn set_init(&self, answer: Result<(), SpeechError>) {
         self.lock().init = answer;
     }
 
-    /// Sets what `is_available` answers.
     pub fn set_available(&self, answer: Result<bool, SpeechError>) {
         self.lock().available = answer;
     }
 
-    /// Sets what `pause` answers.
     pub fn set_pause(&self, answer: Result<(), SpeechError>) {
         self.lock().pause = answer;
     }
 
-    /// Sets what `resume` answers.
     pub fn set_resume(&self, answer: Result<(), SpeechError>) {
         self.lock().resume = answer;
     }
 
-    /// Makes the next `speak` fail to start with `error`, as a platform does when it cannot speak.
     pub fn fail_next_speak(&self, error: SpeechError) {
         self.lock().next_speak_error = Some(error);
     }
 
-    /// Sets what `voices` answers.
     pub fn set_voices(&self, answer: Result<Vec<Voice>, SpeechError>) {
         self.lock().voices = answer;
     }
 
-    /// Sets what `engines` answers.
     pub fn set_engines(&self, answer: Result<Vec<Engine>, SpeechError>) {
         self.lock().engines = answer;
     }
 
-    /// Sets the languages the device offers. `set_language` rejects a tag outside it.
     pub fn set_languages(&self, languages: Vec<String>) {
         self.lock().languages = languages;
     }
 
-    /// Sets the limit `max_speech_input_length` answers; `None` is no limit.
     pub fn set_max_speech_input_length(&self, max: Option<usize>) {
         self.lock().max_len = max;
     }
 
-    /// Sets what `synthesize` answers.
     pub fn set_synthesize(&self, answer: Result<Vec<u8>, SpeechError>) {
         self.lock().synth = answer;
     }
 
-    /// Holds the next `synthesize` until `release_synthesize`, so a second one can overlap it.
     pub fn hold_synthesize(&self) {
         self.lock().synth_hold = Some(Arc::new(Notify::new()));
     }
 
-    /// Lets a held `synthesize` answer.
     pub fn release_synthesize(&self) {
         let hold = self.lock().synth_hold.take();
         if let Some(hold) = hold {
@@ -191,84 +167,67 @@ impl FakeBackend {
         }
     }
 
-    /// How many utterances were given to `speak`.
     pub fn speaks(&self) -> usize {
         self.lock().speaks
     }
 
-    /// How many times `stop` was called.
     pub fn stops(&self) -> usize {
         self.lock().stops
     }
 
-    /// How many times `pause` was called.
     pub fn pauses(&self) -> usize {
         self.lock().pauses
     }
 
-    /// How many times `resume` was called.
     pub fn resumes(&self) -> usize {
         self.lock().resumes
     }
 
-    /// How many times `synthesize` was called.
     pub fn synth_calls(&self) -> usize {
         self.lock().synth_calls
     }
 
-    /// The id of the running utterance.
     pub fn pending_id(&self) -> Option<UtteranceId> {
         self.lock().pending.as_ref().map(|p| p.id)
     }
 
-    /// How many utterances wait in the queue.
     pub fn queued(&self) -> usize {
         self.lock().queue.len()
     }
 
-    /// The text of the last `speak`.
     pub fn last_text(&self) -> Option<String> {
         self.lock().last_text.clone()
     }
 
-    /// Whether the last `speak` asked to interrupt.
     pub fn last_interrupt(&self) -> Option<bool> {
         self.lock().last_interrupt
     }
 
-    /// The tag of the last `set_language`.
     pub fn last_language(&self) -> Option<String> {
         self.lock().last_language.clone()
     }
 
-    /// The id of the last `set_voice`.
     pub fn last_voice(&self) -> Option<String> {
         self.lock().last_voice.clone()
     }
 
-    /// The value of the last `set_rate`.
     pub fn last_rate(&self) -> Option<f32> {
         self.lock().last_rate
     }
 
-    /// The value of the last `set_pitch`.
     pub fn last_pitch(&self) -> Option<f32> {
         self.lock().last_pitch
     }
 
-    /// The value of the last `set_volume`.
     pub fn last_volume(&self) -> Option<f32> {
         self.lock().last_volume
     }
 
-    /// The milliseconds of the last `set_silence`.
     pub fn last_silence(&self) -> Option<u32> {
         self.lock().last_silence
     }
 
-    /// Reports `progress` for the running utterance. Returns `false` when none runs.
     pub fn progress_utterance(&self, location: u64, length: u64) -> bool {
-        // Out of the lock while the handler runs, as the other firings are.
         let pending = self.lock().pending.take();
         let Some(pending) = pending else {
             return false;
@@ -283,8 +242,6 @@ impl FakeBackend {
         true
     }
 
-    /// Finishes the running utterance and starts the next queued one, as the system would.
-    /// Returns `false` when none runs.
     pub fn finish_utterance(&self) -> bool {
         let pending = self.lock().pending.take();
         let Some(pending) = pending else {
@@ -295,7 +252,6 @@ impl FakeBackend {
         true
     }
 
-    /// Fails the running utterance and starts the next queued one. Returns `false` when none runs.
     pub fn error_utterance(&self, error: SpeechError) -> bool {
         let pending = self.lock().pending.take();
         let Some(pending) = pending else {
@@ -306,7 +262,6 @@ impl FakeBackend {
         true
     }
 
-    /// Starts the next queued utterance, if one waits.
     fn advance(&self) {
         let next = self.lock().queue.pop_front();
         if let Some(next) = next {
@@ -316,7 +271,6 @@ impl FakeBackend {
     }
 }
 
-/// A 44-byte WAV header for no samples: what a `synthesize` answer looks like.
 fn wav_header() -> Vec<u8> {
     let mut wav = Vec::with_capacity(44);
     wav.extend_from_slice(b"RIFF");
@@ -335,7 +289,6 @@ fn wav_header() -> Vec<u8> {
     wav
 }
 
-/// Events fire outside the fake's lock: a handler may ask the fake back.
 fn fire(sink: &EventSink, id: UtteranceId, kind: UtteranceEventKind) {
     sink(UtteranceEvent {
         utterance_id: id,
@@ -397,7 +350,6 @@ impl Backend for FakeBackend {
         let cancelled = {
             let mut state = self.lock();
             state.stops += 1;
-            // The running utterance first, then the queue in order; nothing starts after.
             let mut cancelled = state.pending.take().into_iter().collect::<Vec<_>>();
             cancelled.extend(state.queue.drain(..));
             cancelled

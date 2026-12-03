@@ -1,7 +1,3 @@
-// The library's tour: speak (interrupting or queueing), pause, resume, stop,
-// synthesize to WAV, pick a voice and the settings, and watch every event.
-// The memory engine runs by default, so the demo answers the same everywhere;
-// one press swaps in the device's own engine.
 import { computed, mount, signal, Text, View, Scroll, type JSX } from "nsh";
 import { Button, Input } from "nsh/base";
 import {
@@ -14,13 +10,11 @@ import {
   type Voice,
 } from "../../packages/nsh-text-to-speech/src";
 
-/** The scripted answers the memory engine gives: two voices (one not installed) and two languages. */
 const MEMORY_VOICES: Voice[] = [
   { id: "memory-voice", name: "Memory voice", language: "en-US", networkRequired: false, installed: true },
   { id: "memory-remote", name: "Remote voice", language: "en-US", networkRequired: true, installed: false },
 ];
 const MEMORY_LANGUAGES = ["de-DE", "en-US"];
-/** How long the memory engine takes one utterance; a real engine decides on its own. */
 const MEMORY_TURN_MS = 1200;
 const LOG_CAP = 24;
 
@@ -60,10 +54,8 @@ let memory: MemorySpeech | null = null;
 let speech: Speech;
 let unwire: () => void;
 let finishTimer: number | undefined;
-/** A pause holds the memory engine mid-utterance, as a real engine holds its speech. */
 let held = false;
 
-/** The memory engine speaks until finishUtterance ends it; this drives it like the engine a device runs. */
 function memoryTurn(): void {
   if (memory === null) return;
   if (held) {
@@ -133,7 +125,6 @@ const toggleBackend = () => {
   const old = speech;
   unwire();
   makeSpeech(usingDevice());
-  // The engine being dropped keeps its utterances; stop settles them there, out of this UI's sight.
   old.stop().catch(() => {});
   log.set([]);
   wavBytes.set(null);
@@ -210,7 +201,6 @@ function Section(props: { label: string; children?: JSX.Element }) {
   );
 }
 
-/** A row of preset chips. `active` runs inside each row, so a chip's selection stays live. */
 function Chips(props: {
   of: Array<string | number>;
   id: (value: string | number) => string;
@@ -379,7 +369,6 @@ function App() {
   );
 }
 
-// The engine readies as the app loads, so the lists arrive filled.
 makeSpeech(false);
 ready();
 mount(App);

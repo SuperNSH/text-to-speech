@@ -1,13 +1,3 @@
-//! Apple (iOS and macOS): `AVSpeechSynthesizer` behind the [`Backend`] trait.
-//!
-//! One runtime thread owns the synthesizer and its delegate (`Retained` is not `Send`), and a
-//! dispatcher thread hands delegate events to each utterance's sink, so a handler may call back
-//! into the backend. The queue is ours, not AVFoundation's: `speak` queues FIFO, `interrupt`
-//! cancels only the running utterance, and `stop` cancels what is queued with it. Synthesis starts
-//! `writeUtterance:toBufferCallback:` on the runtime thread and gathers its buffers on a thread
-//! of its own, one synthesis at a time, so commands keep being answered while it runs and a
-//! second write never interleaves its buffers.
-
 use std::{
     collections::{HashMap, VecDeque},
     future::ready,
@@ -44,17 +34,12 @@ use crate::{
 
 pub(crate) struct NativeBackend;
 
-/// The process's one runtime: Apple has one speech service. Built on first use; a build failure
-/// is permanent and every later call reports it.
 static RUNTIME: OnceLock<Result<Sender<Command>, SpeechError>> = OnceLock::new();
 
-/// One command's answer back to its awaiting caller.
 type Reply<T> = oneshot::Sender<Result<T, SpeechError>>;
 
 enum Command {
-    /// A terminal event freed the synthesizer; the queue may feed the next utterance.
     Advance,
-    /// The gathering thread finished one synthesis; the slot is free again.
     SynthesisDone,
     Speak {
         text: String,
@@ -113,8 +98,6 @@ enum Command {
     },
 }
 
-/// What the delegate saw, keyed by the utterance's address; the dispatcher turns it into the
-/// event the sink takes.
 #[derive(Debug)]
 enum DelegateEvent {
     Start(usize),
@@ -137,7 +120,6 @@ define_class!(
 
     unsafe impl NSObjectProtocol for Delegate {}
 
-    // Delegate methods run on AVFoundation's thread; the dispatcher thread does the rest.
     unsafe impl AVSpeechSynthesizerDelegate for Delegate {
         #[unsafe(method(speechSynthesizer:didStartSpeechUtterance:))]
         fn did_start(&self, _synthesizer: &AVSpeechSynthesizer, utterance: &AVSpeechUtterance) {
@@ -179,32 +161,21 @@ define_class!(
     }
 );
 
-/// Utterances the delegate may still report on, by address: the runtime inserts on speak, the
-/// dispatcher delivers and removes.
 type Registry = Mutex<HashMap<usize, Active>>;
 
 struct Active {
     id: u64,
-    /// A sink is only ever called from the dispatcher thread; the Mutex makes the Arc
-    /// shareable, since `Box<dyn Fn + Send>` is not `Sync`.
     sink: Arc<Mutex<EventSink>>,
-    /// Pins the utterance for as long as the entry lives: the registry is keyed by address, and
-    /// a freed utterance's address could otherwise be recycled for the next utterance before
-    /// this one's terminal event is delivered.
     _utterance: PinnedUtterance,
 }
 
-/// An utterance held across threads so its address stays taken until its terminal event has
-/// been delivered. The handle is for its lifetime, not for reading: the drop releases it.
 struct PinnedUtterance {
     _utterance: Retained<AVSpeechUtterance>,
 }
 
 // SAFETY: only the reference count crosses threads — ObjC's final release may run on any
-// thread, and no selector is called on the dispatcher thread.
 unsafe impl Send for PinnedUtterance {}
 
-/// The settings one utterance is built from; read on the runtime thread at feed time.
 struct Parameters {
     language: Option<String>,
     voice_id: Option<String>,
@@ -215,7 +186,6 @@ struct Parameters {
 }
 
 impl Parameters {
-    /// AVFoundation's own defaults: mid rate, plain pitch, full volume, no leading silence.
     fn new() -> Self {
         Self {
             language: None,
@@ -228,33 +198,25 @@ impl Parameters {
     }
 }
 
-/// An utterance waiting for the synthesizer, with the sink its events belong to.
 struct Pending {
     id: u64,
     text: String,
     sink: EventSink,
 }
 
-/// The runtime thread's state: the synthesizer, its delegate and our queue.
 struct Runtime {
     synth: Retained<AVSpeechSynthesizer>,
-    /// The synthesizer's delegate is a weak property; holding it keeps the delegate alive.
     _delegate: Retained<Delegate>,
     params: Parameters,
     queue: VecDeque<Pending>,
     next_id: u64,
     registry: Arc<Registry>,
-    /// Whether one synthesis is gathering. Overlapping writes could interleave their buffers,
-    /// so a second write while one gathers is answered `Busy`; `SynthesisDone` clears the slot.
     synthesizing: bool,
-    /// The runtime's own command line, so a gathering thread can report its end.
     commands: Sender<Command>,
-    /// Tests force the synthesizer's answer; `None` asks the real one.
     #[cfg(test)]
     speaking_override: Option<bool>,
 }
 
-/// One synthesized buffer, in the engine's native sample type.
 #[cfg_attr(test, derive(Debug, PartialEq))]
 enum Chunk {
     F32 {
@@ -267,20 +229,16 @@ enum Chunk {
         rate: u32,
         samples: Vec<i16>,
     },
-    /// The zero-length buffer that ends a write.
     Done,
     Unsupported,
 }
 
-/// AVAudioCommonFormat's raw values, as the raw `msg_send!` path reads them.
 const COMMON_FORMAT_FLOAT32: isize = 1;
 const COMMON_FORMAT_INT16: isize = 3;
 
-/// The bound on one buffer's wait, so a stalled write cannot hang the call.
 const SYNTHESIS_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl NativeBackend {
-    /// The runtime's command line, starting the runtime on first use.
     fn commands() -> Result<&'static Sender<Command>, SpeechError> {
         match RUNTIME.get_or_init(start_runtime) {
             Ok(commands) => Ok(commands),
@@ -288,12 +246,10 @@ impl NativeBackend {
         }
     }
 
-    /// Sends one command and awaits its answer; a dead runtime settles the call either way.
     async fn request<T>(build: impl FnOnce(Reply<T>) -> Command) -> Result<T, SpeechError> {
         Self::ask(Self::commands()?, build).await
     }
 
-    /// The same exchange over a given command line, so a runtime that dies is testable.
     async fn ask<T>(
         commands: &Sender<Command>,
         build: impl FnOnce(Reply<T>) -> Command,
@@ -362,7 +318,6 @@ impl Backend for NativeBackend {
     }
 
     fn engines(&self) -> BackendFuture<'_, Result<Vec<Engine>, SpeechError>> {
-        // Desktops and Apple report one: the system synthesizer itself.
         Box::pin(ready(Ok(vec![engine()])))
     }
 
@@ -371,7 +326,6 @@ impl Backend for NativeBackend {
     }
 
     fn max_speech_input_length(&self) -> BackendFuture<'_, Result<Option<usize>, SpeechError>> {
-        // AVFoundation documents no limit on an utterance's text.
         Box::pin(ready(Ok(None)))
     }
 
@@ -418,12 +372,10 @@ impl Backend for NativeBackend {
     }
 }
 
-/// AVSpeechSynthesizer ships with the OS; a missing class means this build cannot run here.
 fn synthesizer_class() -> Option<&'static AnyClass> {
     AnyClass::get(c"AVSpeechSynthesizer")
 }
 
-/// A runtime that cannot start, or died, settles every call as a plain backend fault.
 fn service_gone<E>(_: E) -> SpeechError {
     SpeechError::new(ErrorKind::Backend)
 }
@@ -449,7 +401,6 @@ fn start_runtime() -> Result<Sender<Command>, SpeechError> {
     Ok(commands)
 }
 
-/// Answers commands until the runtime is unreachable; owns the synthesizer throughout.
 fn run(
     inbox: Receiver<Command>,
     events: Sender<DelegateEvent>,
@@ -504,7 +455,6 @@ impl Runtime {
                 let pending = Pending { id, text, sink };
                 let running = self.speaking();
                 if interrupt && running {
-                    // The cancel event frees the synthesizer; the interrupter waits in front.
                     unsafe {
                         self.synth
                             .stopSpeakingAtBoundary(AVSpeechBoundary::Immediate)
@@ -518,8 +468,6 @@ impl Runtime {
                 let _ = reply.send(Ok(id));
             }
             Command::Stop { reply } => {
-                // The queue is cancelled with the running utterance; the running one's cancel
-                // arrives through the delegate, the queued ones were never registered there.
                 unsafe {
                     self.synth
                         .stopSpeakingAtBoundary(AVSpeechBoundary::Immediate)
@@ -605,7 +553,6 @@ impl Runtime {
         }
     }
 
-    /// Starts the next queued utterance when the synthesizer is free.
     fn advance(&mut self) {
         if self.speaking() {
             return;
@@ -615,7 +562,6 @@ impl Runtime {
         }
     }
 
-    /// Whether the synthesizer itself is speaking; the queue is counted by the callers.
     fn speaking(&self) -> bool {
         #[cfg(test)]
         {
@@ -627,10 +573,6 @@ impl Runtime {
         unsafe { self.synth.isSpeaking() }
     }
 
-    /// Registers the utterance, then hands it to the synthesizer, which retains it while
-    /// speaking. The entry pins the utterance too, so the address it is registered under stays
-    /// this one's until the dispatcher has delivered its terminal event — the address is what
-    /// the delegate reports back, and a freed address could be recycled for the next utterance.
     fn feed(&mut self, pending: Pending) {
         // SAFETY: the utterance is built and spoken on this thread.
         let utterance = unsafe { build_utterance(&self.params, &pending.text) };
@@ -650,12 +592,6 @@ impl Runtime {
         unsafe { self.synth.speakUtterance(&utterance) };
     }
 
-    /// Starts one synthesis and answers it on a thread of its own: gathering the write's
-    /// buffers can take as long as the audio, and the runtime thread keeps answering commands
-    /// meanwhile. Only one gathers at a time — overlapping writes could interleave their
-    /// buffers — so a second call while one runs is answered `Busy`. `writeUtterance:
-    /// toBufferCallback:` is macOS 10.15 and iOS 13; an older system can speak but not
-    /// synthesize, which is `NotAvailable` rather than a fault.
     fn start_synthesis(&mut self, text: &str, reply: Reply<Vec<u8>>) {
         let capable = self
             .synth
@@ -671,7 +607,6 @@ impl Runtime {
         let block = chunk_block(chunks);
         let synth: &AVSpeechSynthesizer = &self.synth;
         // SAFETY: the selector was checked above, and AVFoundation copies the block for the
-        // write's duration, so dropping ours below takes no live callback with it.
         unsafe {
             let _: () = msg_send![
                 synth,
@@ -684,14 +619,11 @@ impl Runtime {
             .name("nsh-tts-synthesis".into())
             .spawn(move || settle_synthesis(&assembled, reply, done));
         if started.is_err() {
-            // The failed spawn dropped `reply` with its closure — its receiver settles as a
-            // backend fault — and freed the slot here, because nothing will report Done.
             self.synthesizing = false;
         }
     }
 }
 
-/// Delivers delegate events to their sinks and frees the queue after each terminal one.
 fn dispatch(events: Receiver<DelegateEvent>, registry: Arc<Registry>, commands: Sender<Command>) {
     for event in events {
         let terminal = match event {
@@ -718,15 +650,11 @@ fn dispatch(events: Receiver<DelegateEvent>, registry: Arc<Registry>, commands: 
             }
         };
         if terminal {
-            // Unbounded, so this never blocks; the runtime may be busy synthesizing.
             let _ = commands.send(Command::Advance);
         }
     }
 }
 
-/// Hands one event to its utterance's sink. The sink runs outside the registry lock, so a
-/// handler may call back into the backend; a terminal event removes the entry, and a later
-/// duplicate for the same utterance settles nothing.
 fn deliver(registry: &Registry, address: usize, kind: UtteranceEventKind, terminal: bool) {
     let found = {
         let mut entries = lock(registry);
@@ -750,16 +678,11 @@ fn deliver(registry: &Registry, address: usize, kind: UtteranceEventKind, termin
     }
 }
 
-/// Runs one sink. A panicking handler is caught here: it would otherwise unwind the dispatcher
-/// thread, and every later terminal event — and every awaited speak behind one — would be lost.
-/// The app's own panic hook still reports the panic, and `lock` rides out the poisoned mutex.
 fn run_sink(sink: &Mutex<EventSink>, event: UtteranceEvent) {
     let sink = lock(sink);
     let _ = catch_unwind(AssertUnwindSafe(|| sink(event)));
 }
 
-/// Cancels a never-started utterance's sink on the runtime thread. The panic is caught as
-/// `run_sink` catches one, so a handler bug cannot take the runtime — and every call on it — down.
 fn cancel_sink(sink: &EventSink, id: UtteranceId) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         sink(UtteranceEvent {
@@ -769,8 +692,6 @@ fn cancel_sink(sink: &EventSink, id: UtteranceId) {
     }));
 }
 
-/// The address AVFoundation reports an utterance by: unique while it speaks, because the
-/// synthesizer retains it.
 fn address(utterance: &AVSpeechUtterance) -> usize {
     std::ptr::from_ref(utterance) as usize
 }
@@ -779,7 +700,6 @@ fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
     held.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A system with no voice installed has no engine to speak with.
 fn init_answer(voices: &[Voice]) -> Result<(), SpeechError> {
     if voices.is_empty() {
         Err(SpeechError::new(ErrorKind::EngineMissing))
@@ -788,7 +708,6 @@ fn init_answer(voices: &[Voice]) -> Result<(), SpeechError> {
     }
 }
 
-/// AVFoundation answers pause and resume with a boolean; false means the state did not hold.
 fn pause_answer(accepted: bool) -> Result<(), SpeechError> {
     if accepted {
         Ok(())
@@ -797,8 +716,6 @@ fn pause_answer(accepted: bool) -> Result<(), SpeechError> {
     }
 }
 
-/// Whether a synthesis may start: the OS must offer the write, and only one gathers at a time.
-/// Each refusal names its code.
 fn synthesis_refusal(capable: bool, gathering: bool) -> Option<SpeechError> {
     if !capable {
         return Some(SpeechError::new(ErrorKind::NotAvailable));
@@ -809,7 +726,6 @@ fn synthesis_refusal(capable: bool, gathering: bool) -> Option<SpeechError> {
     None
 }
 
-/// The API's 0.0..=1.0 rate onto AVFoundation's minimum..=maximum.
 fn av_rate(rate: f32) -> f32 {
     // SAFETY: framework constants, present on every Apple target.
     let (min, max) = unsafe {
@@ -821,7 +737,6 @@ fn av_rate(rate: f32) -> f32 {
     min + rate.clamp(0.0, 1.0) * (max - min)
 }
 
-/// The API's 0.5..=2.0 pitch onto AVFoundation's `pitchMultiplier` range.
 fn av_pitch(pitch: f32) -> f32 {
     pitch.clamp(0.5, 2.0)
 }
@@ -830,13 +745,10 @@ fn av_volume(volume: f32) -> f32 {
     volume.clamp(0.0, 1.0)
 }
 
-/// `set_silence`'s milliseconds onto AVFoundation's seconds-based `preUtteranceDelay`.
 fn pre_utterance_delay(ms: u32) -> f64 {
     f64::from(ms) / 1000.0
 }
 
-/// Apple lists installed voices only, and its voice traits mean novelty or personal, not
-/// network.
 fn voice_from_system(id: &str, name: &str, language: &str) -> Voice {
     Voice {
         id: id.to_owned(),
@@ -847,7 +759,6 @@ fn voice_from_system(id: &str, name: &str, language: &str) -> Voice {
     }
 }
 
-/// The distinct BCP 47 tags among the voices, sorted so `languages()` is stable.
 fn languages_of(voices: &[Voice]) -> Vec<String> {
     let mut tags: Vec<String> = voices.iter().map(|voice| voice.language.clone()).collect();
     tags.sort();
@@ -855,7 +766,6 @@ fn languages_of(voices: &[Voice]) -> Vec<String> {
     tags
 }
 
-/// Apple's one engine: the system synthesizer.
 fn engine() -> Engine {
     Engine {
         name: "com.apple.avspeechsynthesis".to_owned(),
@@ -864,11 +774,6 @@ fn engine() -> Engine {
     }
 }
 
-/// The voices `speechVoices` lists, as the API reports them.
-///
-/// # Safety
-///
-/// Safe from any thread; the class method is thread-safe.
 unsafe fn system_voices() -> Vec<Voice> {
     // SAFETY: see the safety note on the function.
     unsafe { AVSpeechSynthesisVoice::speechVoices() }
@@ -883,12 +788,6 @@ unsafe fn system_voices() -> Vec<Voice> {
         .collect()
 }
 
-/// Builds one utterance with the current settings applied. A voice that vanished since it was
-/// set falls back to the language voice, or the system default.
-///
-/// # Safety
-///
-/// Must run on the runtime thread.
 unsafe fn build_utterance(params: &Parameters, text: &str) -> Retained<AVSpeechUtterance> {
     // SAFETY: see the safety note on the function.
     unsafe {
@@ -914,8 +813,6 @@ unsafe fn build_utterance(params: &Parameters, text: &str) -> Retained<AVSpeechU
     }
 }
 
-/// The write's buffer callback: each buffer AVFoundation hands over becomes one chunk. The ObjC
-/// signature is void(^)(AVAudioBuffer*); AnyObject stands in for the buffer type.
 fn chunk_block(chunks: Sender<Chunk>) -> RcBlock<dyn Fn(NonNull<AnyObject>)> {
     RcBlock::new(move |buffer: NonNull<AnyObject>| {
         // SAFETY: the buffer is valid for the call, and read_chunk checks its class.
@@ -924,15 +821,8 @@ fn chunk_block(chunks: Sender<Chunk>) -> RcBlock<dyn Fn(NonNull<AnyObject>)> {
     })
 }
 
-/// Reads one synthesized buffer. The PCM buffer accessors run through `msg_send!`, written when
-/// their generated bindings were still feature-gated out; the safety notes stand either way.
-///
-/// # Safety
-///
-/// `buffer` must be a valid AVAudioBuffer for the duration of the call.
 unsafe fn read_chunk(buffer: &AnyObject) -> Chunk {
     // SAFETY: selectors and types match the AVAudioPCMBuffer interface; a missing class or a
-    // failing lookup yields Unsupported instead of a call on the wrong type.
     unsafe {
         let Some(pcm) = AnyClass::get(c"AVAudioPCMBuffer") else {
             return Chunk::Unsupported;
@@ -950,7 +840,6 @@ unsafe fn read_chunk(buffer: &AnyObject) -> Chunk {
         let channels: u32 = msg_send![&*format, channelCount];
         let common: isize = msg_send![&*format, commonFormat];
         let stride: usize = msg_send![buffer, stride];
-        // Sample rates are small positive numbers; anything else is not PCM we can encode.
         if !(0.0..=1_000_000.0).contains(&rate) || channels > u32::from(u16::MAX) {
             return Chunk::Unsupported;
         }
@@ -986,12 +875,6 @@ unsafe fn read_chunk(buffer: &AnyObject) -> Chunk {
     }
 }
 
-/// Copies one buffer's samples out interleaved: `data` holds one pointer per channel, each
-/// channel's frames `stride` apart — AVAudioPCMBuffer's channel layout.
-///
-/// # Safety
-///
-/// `data` must hold `channels` valid pointers to `frames` readable samples each.
 unsafe fn gather<T: Copy>(
     data: *mut NonNull<T>,
     channels: usize,
@@ -1011,7 +894,6 @@ unsafe fn gather<T: Copy>(
     }
 }
 
-/// The synthesized audio gathered so far, in the format the first buffer set.
 #[derive(Default)]
 struct Pcm {
     channels: u16,
@@ -1033,7 +915,6 @@ impl Pcm {
         Ok(())
     }
 
-    /// Buffers must agree on the format; a change means the stream is not one utterance.
     fn set_format(&mut self, channels: u16, rate: u32) -> Result<(), SpeechError> {
         if channels == 0 || rate == 0 {
             return Err(failed_synthesis());
@@ -1055,13 +936,10 @@ impl Pcm {
     }
 }
 
-/// A synthesis that produced no usable audio; AVFoundation reports no reason code for it.
 fn failed_synthesis() -> SpeechError {
     SpeechError::new(ErrorKind::SynthesisFailed)
 }
 
-/// Gathers the write's buffers into WAV bytes. A write that stalls past its bound, or ends
-/// without its zero-length terminator, is a backend fault.
 fn assemble(chunks: &Receiver<Chunk>) -> Result<Vec<u8>, SpeechError> {
     let mut pcm = Pcm::default();
     loop {
@@ -1085,16 +963,11 @@ fn assemble(chunks: &Receiver<Chunk>) -> Result<Vec<u8>, SpeechError> {
     }
 }
 
-/// One gathering thread's whole job: answer the caller with the assembled audio, then report
-/// the synthesis slot free. A panic unwinding through this drops the reply, which settles the
-/// caller as a backend fault; the guard frees the slot on that path too.
 fn settle_synthesis(chunks: &Receiver<Chunk>, reply: Reply<Vec<u8>>, done: Sender<Command>) {
     let _free_slot = SynthesisDoneGuard(done);
     let _ = reply.send(assemble(chunks));
 }
 
-/// Sends `SynthesisDone` when dropped — on return and on unwind alike — so the one-write slot
-/// frees whenever its gathering thread ends, panic included.
 struct SynthesisDoneGuard(Sender<Command>);
 
 impl Drop for SynthesisDoneGuard {
@@ -1103,12 +976,10 @@ impl Drop for SynthesisDoneGuard {
     }
 }
 
-/// Float samples land inside 16-bit PCM without wrapping.
 fn quantize(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * 32767.0) as i16
 }
 
-/// A 16-bit PCM WAV file: 44-byte header, little-endian throughout.
 fn encode_wav(samples: &[i16], channels: u16, sample_rate: u32) -> Vec<u8> {
     let data_len = (samples.len() as u32) * 2;
     let block_align = channels * 2;
@@ -1142,18 +1013,14 @@ mod tests {
 
     use super::*;
 
-    /// The runtime is process-wide: its callers take turns, so one test's settings and queries
-    /// never interleave with another's.
     static RUNTIME_TURN: Mutex<()> = Mutex::new(());
 
-    /// One backend call's bound, so a wedged runtime fails the test instead of hanging CI.
     const CALL_BOUND: Duration = Duration::from_secs(45);
 
     fn my_turn() -> MutexGuard<'static, ()> {
         lock(&RUNTIME_TURN)
     }
 
-    /// Drives one backend call to its settle under the bound.
     fn drive<T>(future: impl Future<Output = T>) -> T {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -1342,8 +1209,6 @@ mod tests {
     #[test]
     #[cfg(debug_assertions)]
     fn a_panicking_gather_still_frees_the_slot_and_settles_the_caller() {
-        // The audit's panic: channels at the u16 cap overflow encode_wav's block_align, which
-        // debug builds turn into a unwind instead of a wrap.
         let (chunks, assembled) = mpsc::channel();
         chunks
             .send(Chunk::I16 {
@@ -1370,7 +1235,6 @@ mod tests {
             ),
             "the unwound gather must free the slot, or every later synthesize answers Busy"
         );
-        // The dropped reply settles the caller exactly once, as the backend fault.
         assert_eq!(
             answered
                 .try_recv()
@@ -1448,7 +1312,6 @@ mod tests {
             kind: UtteranceEventKind::Finish,
         };
         run_sink(&sink, event.clone());
-        // The dispatcher lives on: the poisoned sink still takes its next event.
         let seen = Arc::new(Mutex::new(false));
         let recorded = Arc::clone(&seen);
         *lock(&sink) = Box::new(move |_| *recorded.lock().unwrap() = true);
@@ -1472,7 +1335,6 @@ mod tests {
             synthesis_refusal(true, true),
             Some(SpeechError::new(ErrorKind::Busy))
         );
-        // A system without the write says so even while one would gather.
         assert_eq!(
             synthesis_refusal(false, true),
             Some(SpeechError::new(ErrorKind::NotAvailable))
@@ -1498,7 +1360,6 @@ mod tests {
         let right = [-1.0f32, 0.5];
         let channels = [NonNull::from(&left[0]), NonNull::from(&right[0])];
         // SAFETY: two pointers to two readable samples each, stride 1, as AVAudioPCMBuffer
-        // lays its channels out.
         let samples = unsafe { gather(NonNull::from(&channels[0]).as_ptr(), 2, 2, 1) };
         assert_eq!(samples, [0.0, -1.0, 1.0, 0.5]);
     }
@@ -1507,7 +1368,6 @@ mod tests {
     fn a_non_pcm_buffer_reads_as_unsupported() {
         let plain = NSString::from_str("not a buffer");
         // SAFETY: an upcast to the root object type is always valid; read_chunk checks the
-        // class before touching any PCM accessor.
         let object: Retained<AnyObject> = unsafe { Retained::cast_unchecked(plain) };
         assert!(matches!(unsafe { read_chunk(&object) }, Chunk::Unsupported));
     }
@@ -1542,7 +1402,6 @@ mod tests {
         events
             .send(DelegateEvent::Finish(address(&utterance)))
             .unwrap();
-        // A terminal past removal settles nothing, and still frees the queue.
         events
             .send(DelegateEvent::Cancel(address(&utterance)))
             .unwrap();
@@ -1591,7 +1450,6 @@ mod tests {
             sink: Box::new(|_| ()),
             reply,
         });
-        // The empty utterance has nothing to say: it was numbered, built and pinned, silently.
         assert_eq!(answered.blocking_recv().unwrap().unwrap(), 1);
         assert_eq!(lock(&registry).len(), 1);
     }
@@ -1629,7 +1487,6 @@ mod tests {
     fn init_answers_ready_where_the_system_has_voices() {
         let _turn = my_turn();
         let voices = drive(NativeBackend.voices()).unwrap();
-        // The whole contract: EngineMissing exactly where no voice exists.
         let expected = if voices.is_empty() {
             Err(ErrorKind::EngineMissing)
         } else {
@@ -1673,7 +1530,6 @@ mod tests {
     fn listed_voices_and_languages_set_cleanly() {
         let _turn = my_turn();
         let backend = NativeBackend;
-        // A voiceless system cannot be set; anything listed must be.
         let voices = drive(backend.voices()).unwrap();
         let Some(voice) = voices.first() else {
             return;
@@ -1701,9 +1557,6 @@ mod tests {
     #[test]
     fn synthesize_settles_once_with_wav_or_a_coded_fault() {
         let _turn = my_turn();
-        // writeUtterance:toBufferCallback: renders to buffers and plays nothing. A headless
-        // runtime (CI, no speech session) never starts the write: the call then settles
-        // through the chunk bound as `Backend`, or `NotAvailable` where the write is absent.
         match drive(NativeBackend.synthesize("synthesized, not spoken")) {
             Ok(bytes) => {
                 assert_eq!(&bytes[0..4], b"RIFF");
@@ -1717,15 +1570,12 @@ mod tests {
         }
     }
 
-    /// A non-interleaved PCM buffer of `frames` frames at 22.05 kHz. No speech session is
-    /// involved: the format and the buffer are plain AVFoundation allocations.
     fn pcm_buffer(
         common: AVAudioCommonFormat,
         channels: u32,
         frames: u32,
     ) -> Retained<AVAudioPCMBuffer> {
         // SAFETY: the format is PCM, so the buffer init raises nothing, and the length set
-        // stays inside the capacity.
         unsafe {
             let format = AVAudioFormat::initWithCommonFormat_sampleRate_channels_interleaved(
                 AVAudioFormat::alloc(),
@@ -1746,18 +1596,11 @@ mod tests {
         }
     }
 
-    /// The buffer as the root object type the write's callback receives.
     fn as_object(buffer: &AVAudioPCMBuffer) -> &AnyObject {
         // SAFETY: every Objective-C object is a valid AnyObject.
         unsafe { &*std::ptr::from_ref(buffer).cast::<AnyObject>() }
     }
 
-    /// Writes one channel's samples through a buffer's channel pointers.
-    ///
-    /// # Safety
-    ///
-    /// `data` must hold a pointer for `channel` to at least `samples.len()` writable frames,
-    /// one sample apart.
     unsafe fn fill_channel<T: Copy>(data: *mut NonNull<T>, channel: usize, samples: &[T]) {
         // SAFETY: see the safety note on the function.
         unsafe {
@@ -1855,7 +1698,6 @@ mod tests {
     fn a_vanished_voice_falls_back_to_the_language_voice() {
         // SAFETY: class-method queries and an utterance built and read on this thread.
         unsafe {
-            // A voiceless system has no language to fall back to.
             if let Some(listed) = system_voices().first() {
                 let mut params = Parameters::new();
                 params.voice_id = Some("no.such.voice".to_owned());
@@ -1875,7 +1717,6 @@ mod tests {
         // SAFETY: the buffer owns one channel of two writable float frames.
         unsafe { fill_channel(audio.floatChannelData(), 0, &[0.5f32, -0.5]) };
         let end = pcm_buffer(AVAudioCommonFormat::PCMFormatFloat32, 1, 0);
-        // Called as AVFoundation calls it: once per buffer, the empty one last.
         for buffer in [&audio, &end] {
             let object = as_object(buffer);
             block.call((NonNull::from(object),));
@@ -1887,8 +1728,6 @@ mod tests {
         assert_eq!(&wav[46..48], &quantize(-0.5).to_le_bytes());
     }
 
-    /// A runtime on hand-held channels: the test stands in for AVFoundation and for the
-    /// dispatcher thread, so no speech session is needed.
     struct Rig {
         runtime: Runtime,
         registry: Arc<Registry>,
@@ -1913,8 +1752,6 @@ mod tests {
             }
         }
 
-        /// Speaks empty text with a sink that records into `seen`, and answers its id: no
-        /// audio session ever starts, and the text plays no part in the state machine.
         fn speak(&mut self, interrupt: bool) -> u64 {
             let seen = Arc::clone(&self.seen);
             let (reply, answered) = oneshot::channel();
@@ -1927,9 +1764,6 @@ mod tests {
             answered.blocking_recv().unwrap().unwrap()
         }
 
-        /// Messages the delegate as AVFoundation would for the utterance fed under `id`, then
-        /// runs the dispatcher and the runtime over what that raised. Only what is already
-        /// queued is handled, so this cannot wait.
         fn report(&mut self, id: u64, event: fn(usize) -> DelegateEvent) {
             let utterance = lock(&self.registry)
                 .values()
@@ -1989,7 +1823,6 @@ mod tests {
             answered.blocking_recv().unwrap().unwrap()
         }
 
-        /// The ids the delegate may still report on.
         fn registered(&self) -> Vec<u64> {
             let mut ids: Vec<u64> = lock(&self.registry)
                 .values()
@@ -1999,7 +1832,6 @@ mod tests {
             ids
         }
 
-        /// What the sinks saw, as (utterance id, event) in delivery order.
         fn seen(&self) -> Vec<(u64, UtteranceEventKind)> {
             lock(&self.seen)
                 .iter()
@@ -2008,7 +1840,6 @@ mod tests {
         }
     }
 
-    /// The progress event `Rig::report` sends: the range is fixed there.
     fn progress(address: usize) -> DelegateEvent {
         DelegateEvent::Progress(address, 0, 0)
     }
@@ -2048,10 +1879,8 @@ mod tests {
         let third = rig.speak(true);
         assert_eq!(rig.runtime.queue.len(), 2);
         assert!(rig.is_speaking());
-        // A speaking synthesizer holds the queue back.
         rig.runtime.handle(Command::Advance);
         assert_eq!(rig.registered(), [first]);
-        // The cancel frees the synthesizer: the interrupter runs next, ahead of the queue.
         rig.runtime.speaking_override = Some(false);
         rig.report(first, DelegateEvent::Cancel);
         assert_eq!(rig.registered(), [third]);
@@ -2086,7 +1915,6 @@ mod tests {
             rig.runtime.queue.is_empty(),
             "the queue is drained, not kept"
         );
-        // The queued utterances never started: each settles with one cancel, in queue order.
         assert_eq!(
             rig.seen(),
             [
@@ -2094,7 +1922,6 @@ mod tests {
                 (second, UtteranceEventKind::Cancel),
             ]
         );
-        // The running utterance's cancel still arrives through the delegate.
         rig.runtime.speaking_override = Some(false);
         rig.report(running, DelegateEvent::Cancel);
         assert_eq!(
@@ -2128,7 +1955,6 @@ mod tests {
 
     #[test]
     fn a_dead_runtime_settles_the_call_as_a_backend_fault() {
-        // The line is closed: the command cannot even be sent.
         let (commands, inbox) = channel();
         drop(inbox);
         assert_eq!(
@@ -2139,7 +1965,6 @@ mod tests {
             .kind(),
             ErrorKind::Backend
         );
-        // The runtime takes the command and dies before answering it.
         let (commands, inbox) = channel();
         let dying = thread::spawn(move || drop(inbox.recv()));
         assert_eq!(
@@ -2156,7 +1981,6 @@ mod tests {
     #[test]
     fn speak_settles_with_the_utterance_id() {
         let _turn = my_turn();
-        // Empty text starts no audio; the id is assigned when the command is taken.
         let id = drive(NativeBackend.speak("", false, Box::new(|_| ())))
             .unwrap()
             .expect("Apple numbers every utterance");

@@ -1,22 +1,3 @@
-//! Android: `android.speech.tts.TextToSpeech` over JNI, the technique of tts-rs's Android backend.
-//!
-//! The VM and the activity come from `ndk-context`; an app where nothing published them (an NSH
-//! app has nothing doing that yet) settles every call with `ERR_TTS_NOT_AVAILABLE`. `init` waits
-//! for the engine's `onInit`, whose failure is `ERR_TTS_ENGINE_MISSING`; `LANG_MISSING_DATA` and
-//! `LANG_NOT_SUPPORTED` map to their codes. Android's TTS has no pause or resume, so those two
-//! settle `ERR_TTS_BACKEND` rather than pretend; its `stop` also flushes the engine's own queue
-//! without reporting the flushed utterances, so this backend settles every sink itself.
-//!
-//! Callbacks arrive through `dev.supernsh.tts.Bridge`, a class extending
-//! `UtteranceProgressListener` that implements `OnInitListener` with one public native method per
-//! `BRIDGE_METHODS` entry; ART accepts no interface implemented from Rust alone. Its dex is the
-//! embedded `BRIDGE_DEX` (format 038), built with `javac -bootclasspath $ANDROID_JAR` and `d8
-//! --min-api 26 --lib $ANDROID_JAR`, and loaded through `InMemoryDexClassLoader` (API 26+).
-//!
-//! The tests at the bottom are pure-function tests: they compile under the aarch64-linux-android
-//! cross-check and would run on an Android runner, which this workflow does not drive (AGENTS.md
-//! forbids local emulators).
-
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -42,7 +23,6 @@ use crate::{
     options::{Engine, UtteranceEvent, UtteranceEventKind, UtteranceId, Voice},
 };
 
-/// `dev.supernsh.tts.Bridge`, dex format 038, min-api 26. See the module header for rebuilding.
 #[rustfmt::skip]
 const BRIDGE_DEX: &[u8] = &[
     0x64, 0x65, 0x78, 0x0a, 0x30, 0x33, 0x38, 0x00, 0x90, 0xad, 0x43, 0x7a, 0x28, 0x01, 0x0d, 0x40,
@@ -113,32 +93,23 @@ const BRIDGE_DEX: &[u8] = &[
     0x80, 0x03, 0x00, 0x00,
 ];
 
-/// `TextToSpeech.QUEUE_ADD` (0) queues behind a running utterance; `QUEUE_FLUSH` (1) cancels it.
 const QUEUE_ADD: jint = 0;
 const QUEUE_FLUSH: jint = 1;
-/// `TextToSpeech.LANG_MISSING_DATA` and `LANG_NOT_SUPPORTED`; 0 to 2 mean the language is usable.
 const LANG_MISSING_DATA: jint = -1;
 const LANG_NOT_SUPPORTED: jint = -2;
-/// `TextToSpeech.Engine.KEY_PARAM_VOLUME`, the per-utterance volume key in the speak bundle.
 const KEY_PARAM_VOLUME: &str = "volume";
-/// `TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED`, marking a voice that still needs downloading.
 const KEY_FEATURE_NOT_INSTALLED: &str = "notInstalled";
-/// Bounded waits: `onInit` arrives on the app's main thread, and a caller on that same thread must
-/// still settle, as must a synthesis whose engine never calls back.
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(5);
 const SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// `QUEUE_FLUSH` when interrupting, `QUEUE_ADD` when queueing behind the running utterance.
 fn queue_mode(interrupt: bool) -> jint {
     if interrupt { QUEUE_FLUSH } else { QUEUE_ADD }
 }
 
-/// Our rate (0.0 to 1.0, 0.5 normal) to the engine's multiplier (1.0 normal), as flutter_tts has it.
 fn speech_rate(rate: f32) -> f32 {
     rate * 2.0
 }
 
-/// The engine's `setLanguage`/`setVoice` answer: 0 to 2 usable, -1 data missing, -2 unsupported.
 fn language_result(code: jint) -> Result<(), SpeechError> {
     match code {
         LANG_MISSING_DATA => Err(SpeechError::new(ErrorKind::LanguageMissingData)),
@@ -148,7 +119,6 @@ fn language_result(code: jint) -> Result<(), SpeechError> {
     }
 }
 
-/// `onInit`'s status: 0 means the engine came up, anything else that none did.
 fn init_result(status: jint) -> Result<(), SpeechError> {
     if status == 0 {
         Ok(())
@@ -157,7 +127,6 @@ fn init_result(status: jint) -> Result<(), SpeechError> {
     }
 }
 
-/// The engine's int return: 0 is success, anything else a fault carrying the code as its status.
 fn call_result(rv: jint) -> Result<(), SpeechError> {
     if rv == 0 {
         Ok(())
@@ -166,7 +135,6 @@ fn call_result(rv: jint) -> Result<(), SpeechError> {
     }
 }
 
-/// Which call an Android utterance id belongs to, as built by the `*_id` functions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Utterance {
     Speak(UtteranceId),
@@ -174,8 +142,6 @@ enum Utterance {
     Silence,
 }
 
-/// `onRangeStart`'s [start, end) character range: where the utterance got to, and how many
-/// characters that stretch spans. Negative inputs clamp to zero.
 fn progress(start: jint, end: jint) -> UtteranceEventKind {
     UtteranceEventKind::Progress {
         location: u64::try_from(start).unwrap_or(0),
@@ -183,14 +149,10 @@ fn progress(start: jint, end: jint) -> UtteranceEventKind {
     }
 }
 
-/// Whether `speak` may start at once: `onInit` must have succeeded and the engine object be
-/// stored. Anything less queues, because `TextToSpeech.speak` only errors while the service
-/// is still connecting.
 fn can_start_now(initialized: Option<&Result<(), SpeechError>>, has_tts: bool) -> bool {
     initialized.is_some_and(|result| result.is_ok()) && has_tts
 }
 
-/// The engine's `getMaxSpeechInputLength` answer; a negative one is no usable limit, so `None`.
 fn max_length(rv: jint) -> Option<usize> {
     usize::try_from(rv).ok()
 }
@@ -207,7 +169,6 @@ fn silence_id(id: UtteranceId) -> String {
     format!("silence:{id}")
 }
 
-/// Splits an Android utterance id into its call; internal ids carry a prefix the engine echoes back.
 fn parse_utterance(id: &str) -> Option<Utterance> {
     if let Some(id) = id.strip_prefix("synth:") {
         return id.parse().ok().map(Utterance::Synthesis);
@@ -218,14 +179,12 @@ fn parse_utterance(id: &str) -> Option<Utterance> {
     id.parse().ok().map(Utterance::Speak)
 }
 
-/// Every JNI fault is a coded `Backend` error; none of them panics past this boundary.
 impl From<jni::errors::Error> for SpeechError {
     fn from(_: jni::errors::Error) -> Self {
         SpeechError::new(ErrorKind::Backend)
     }
 }
 
-/// One utterance held until the engine reports `onInit`, replayed FIFO unless interrupted away.
 struct Queued {
     id: UtteranceId,
     text: String,
@@ -234,29 +193,20 @@ struct Queued {
 
 #[derive(Default)]
 struct EngineState {
-    /// `None` until `onInit` answers; `Err` is why the engine cannot run.
     initialized: Option<Result<(), SpeechError>>,
-    /// The application context and the `TextToSpeech` object, once construction stored them.
     context: Option<Arc<Global<JObject<'static>>>>,
     tts: Option<Arc<Global<JObject<'static>>>>,
-    /// The sinks of utterances the engine has taken, by id; each is taken out to fire exactly once.
     sinks: HashMap<UtteranceId, EventSink>,
-    /// `speak` calls made before the engine object was stored; a replay speaks them.
     queued: Vec<Queued>,
-    /// Blocked `synthesize` calls by id; their `onDone`/`onStop`/`onError` completes them.
     syntheses: HashMap<UtteranceId, mpsc::Sender<Result<(), SpeechError>>>,
-    /// What the app last asked for, so a replay restores it onto the engine.
     language: Option<String>,
     voice: Option<String>,
     rate: Option<f32>,
     pitch: Option<f32>,
-    /// Per-utterance settings the engine takes in its speak bundle rather than up front.
     volume: Option<f32>,
     silence_ms: u32,
 }
 
-/// The one engine every backend shares — Android has one system TTS. Constructed once, never
-/// dropped: the engine service and its global references live for the process.
 struct AndroidEngine {
     vm: JavaVM,
     state: Mutex<EngineState>,
@@ -265,27 +215,18 @@ struct AndroidEngine {
 
 static BRIDGE: OnceLock<Global<JClass<'static>>> = OnceLock::new();
 static NEXT_UTTERANCE_ID: AtomicU64 = AtomicU64::new(1);
-/// Set before construction starts (a synchronous `onInit` must find the engine) and read by the
-/// JNI callbacks; never locked while JNI runs.
 static ENGINE: Mutex<Option<Arc<AndroidEngine>>> = Mutex::new(None);
-/// Serializes construction only; callbacks never take it, so the constructor's re-entrant
-/// `onInit` cannot deadlock against it.
 static CONSTRUCTING: Mutex<()> = Mutex::new(());
-/// Serializes the ndk-context probe's panic-hook swap; see [`vm_and_context`].
 static PROBING: Mutex<()> = Mutex::new(());
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The engine the callbacks report for, if one is registered.
 fn active() -> Option<Arc<AndroidEngine>> {
     locked(&ENGINE).clone()
 }
 
-/// ndk-context's getter panics while nothing is installed and it has no try-get, so the probe
-/// silences the hook and catches, as biometrics does; [`PROBING`] keeps the swap atomic against
-/// concurrent probes. Absence is `NotAvailable`.
 fn vm_and_context() -> Result<(JavaVM, *mut c_void), SpeechError> {
     let _probe = locked(&PROBING);
     let previous = std::panic::take_hook();
@@ -301,8 +242,6 @@ fn vm_and_context() -> Result<(JavaVM, *mut c_void), SpeechError> {
     Ok((unsafe { JavaVM::from_raw(vm.cast()) }, context))
 }
 
-/// The `Bridge` class, defined from `BRIDGE_DEX` on first use — deferred, because its parent
-/// class loader only exists once the app runs.
 fn bridge(
     env: &mut Env<'_>,
     context: &JObject<'_>,
@@ -318,7 +257,6 @@ fn bridge(
             &[],
         )?
         .l()?;
-    // The class loader keeps referencing the buffer, so leak a mutable copy of the dex data.
     let dex: &'static mut [u8] = Box::leak(Box::from(BRIDGE_DEX));
     let buffer = unsafe { env.new_direct_byte_buffer(dex.as_mut_ptr(), dex.len())? };
     let loader = env.new_object(
@@ -338,13 +276,9 @@ fn bridge(
     let class = env.cast_local::<JClass>(class)?;
     unsafe { env.register_native_methods(&class, BRIDGE_METHODS)? };
     let class = env.new_global_ref(&class)?;
-    // A racing thread may have won, in which case its class wins and ours is dropped.
     Ok(BRIDGE.get_or_init(move || class))
 }
 
-/// Resolves the application context (so an Activity is never pinned), defines the bridge, and
-/// builds the `TextToSpeech` with the default engine. A synchronous `onInit` from inside the
-/// constructor finds the engine already registered.
 fn construct(
     env: &mut Env<'_>,
     engine: &Arc<AndroidEngine>,
@@ -387,7 +321,6 @@ fn construct(
     Ok(())
 }
 
-/// Settles everything waiting on the engine with `error`, exactly once each.
 fn fail_all(engine: &Arc<AndroidEngine>, error: SpeechError) {
     let (sinks, syntheses) = {
         let mut state = locked(&engine.state);
@@ -408,9 +341,6 @@ fn fail_all(engine: &Arc<AndroidEngine>, error: SpeechError) {
     }
 }
 
-/// The engine of this process, constructing it (once) if need be. The registration order is the
-/// deadlock contract: the slot is filled before JNI runs, and the callbacks never take
-/// `CONSTRUCTING`.
 fn ensure() -> Result<Arc<AndroidEngine>, SpeechError> {
     if let Some(engine) = active() {
         return Ok(engine);
@@ -431,9 +361,6 @@ fn ensure() -> Result<Arc<AndroidEngine>, SpeechError> {
         .attach_current_thread(|env| construct(env, &engine, context_raw));
     let built = built.and_then(|()| replay(&engine));
     if let Err(error) = built {
-        // Mark the failure and retire the slot before settling anyone: a sink that reenters a
-        // backend call then either reads the failure, or builds a fresh engine through the empty
-        // slot — never this thread's CONSTRUCTING, and never the dying engine's queue.
         {
             let mut state = locked(&engine.state);
             state.initialized = Some(Err(error.clone()));
@@ -455,8 +382,6 @@ fn ensure() -> Result<Arc<AndroidEngine>, SpeechError> {
     Ok(engine)
 }
 
-/// Blocks until `onInit` answers or the bound passes; a caller on the thread that would deliver
-/// `onInit` gets `Backend` after the bound instead of a hang.
 fn wait_ready(engine: &Arc<AndroidEngine>) -> Result<(), SpeechError> {
     let mut state = locked(&engine.state);
     if state.initialized.is_none() {
@@ -472,7 +397,6 @@ fn wait_ready(engine: &Arc<AndroidEngine>) -> Result<(), SpeechError> {
         .unwrap_or_else(|| Err(SpeechError::new(ErrorKind::Backend)))
 }
 
-/// Takes the utterance's sink and runs it outside every lock: a handler may call back in.
 fn fire(engine: &Arc<AndroidEngine>, id: UtteranceId, kind: UtteranceEventKind) {
     let sink = locked(&engine.state).sinks.remove(&id);
     if let Some(sink) = sink {
@@ -483,7 +407,6 @@ fn fire(engine: &Arc<AndroidEngine>, id: UtteranceId, kind: UtteranceEventKind) 
     }
 }
 
-/// Hands a blocked `synthesize` its answer.
 fn complete(engine: &Arc<AndroidEngine>, id: UtteranceId, result: Result<(), SpeechError>) {
     let done = locked(&engine.state).syntheses.remove(&id);
     if let Some(done) = done {
@@ -491,10 +414,6 @@ fn complete(engine: &Arc<AndroidEngine>, id: UtteranceId, result: Result<(), Spe
     }
 }
 
-/// Restores the stored settings onto a ready engine and speaks the queue. Called from `onInit`
-/// (the app's main thread) and from `ensure` (the constructor's thread, for the `onInit` that
-/// ran synchronously inside the constructor). Utterances stay queued while the engine is not
-/// ready: speaking before `onInit` only fails them.
 fn replay(engine: &Arc<AndroidEngine>) -> Result<(), SpeechError> {
     let (initialized, tts) = {
         let state = locked(&engine.state);
@@ -516,7 +435,6 @@ fn replay(engine: &Arc<AndroidEngine>) -> Result<(), SpeechError> {
                     std::mem::take(&mut state.queued),
                 )
             };
-            // Restoring settings can fail on an engine that lacks them; the utterances still go out.
             if let Some(language) = language.as_deref() {
                 let _ = apply_language(env, tts.as_obj(), language);
             }
@@ -545,7 +463,6 @@ fn replay(engine: &Arc<AndroidEngine>) -> Result<(), SpeechError> {
         })
 }
 
-/// The per-utterance volume bundle, or `None` to pass the engine a null bundle.
 fn volume_bundle<'local>(
     env: &mut Env<'local>,
     volume: Option<f32>,
@@ -564,8 +481,6 @@ fn volume_bundle<'local>(
     Ok(Some(bundle))
 }
 
-/// Speaks one utterance now: the stored silence first (its own id, so its callbacks are ignored),
-/// then the text, queueing or flushing as asked.
 fn speak_utterance(
     env: &mut Env<'_>,
     engine: &Arc<AndroidEngine>,
@@ -614,7 +529,6 @@ fn speak_utterance(
     call_result(rv)
 }
 
-/// One `getVoices` entry as our `Voice`; the Android name is the id `set_voice` takes.
 fn voice_of(env: &mut Env<'_>, voice: &JObject<'_>) -> Result<Voice, SpeechError> {
     let name = env
         .call_method(
@@ -658,7 +572,6 @@ fn voice_of(env: &mut Env<'_>, voice: &JObject<'_>) -> Result<Voice, SpeechError
             &[],
         )?
         .l()?;
-    // A null feature set, or one without the marker, counts as installed, as flutter_tts reads it.
     let installed = if features.is_null() {
         true
     } else {
@@ -680,7 +593,6 @@ fn voice_of(env: &mut Env<'_>, voice: &JObject<'_>) -> Result<Voice, SpeechError
     })
 }
 
-/// Walks a Java `Set`/`List`; a null collection reads as empty.
 fn for_each_element(
     env: &mut Env<'_>,
     collection: &JObject<'_>,
@@ -716,7 +628,6 @@ fn for_each_element(
     Ok(())
 }
 
-/// The engine's voices, in the order it reports them.
 fn voices_of(env: &mut Env<'_>, tts: &JObject<'_>) -> Result<Vec<Voice>, SpeechError> {
     let set = env
         .call_method(
@@ -734,7 +645,6 @@ fn voices_of(env: &mut Env<'_>, tts: &JObject<'_>) -> Result<Vec<Voice>, SpeechE
     Ok(voices)
 }
 
-/// `setLanguage` for a BCP 47 tag, mapping the engine's answer.
 fn apply_language(env: &mut Env<'_>, tts: &JObject<'_>, tag: &str) -> Result<(), SpeechError> {
     let tag = env.new_string(tag)?;
     let locale = env
@@ -759,7 +669,6 @@ fn apply_language(env: &mut Env<'_>, tts: &JObject<'_>, tag: &str) -> Result<(),
     language_result(rv)
 }
 
-/// `setVoice` for a voice the engine reports; an unknown name is `VoiceNotFound`.
 fn apply_voice(env: &mut Env<'_>, tts: &JObject<'_>, id: &str) -> Result<(), SpeechError> {
     let set = env
         .call_method(
@@ -769,7 +678,6 @@ fn apply_voice(env: &mut Env<'_>, tts: &JObject<'_>, id: &str) -> Result<(), Spe
             &[],
         )?
         .l()?;
-    // The voice object cannot leave the walk (its frame owns it), so setVoice happens inside.
     let mut answer: Option<Result<(), SpeechError>> = None;
     for_each_element(env, &set, |env, voice| {
         if answer.is_some() {
@@ -819,8 +727,6 @@ fn apply_pitch(env: &mut Env<'_>, tts: &JObject<'_>, pitch: f32) -> Result<(), S
     call_result(rv)
 }
 
-// The callbacks receive nothing but their arguments, so they work through the engine slot. Names
-// and signatures must stay in step with the `Bridge` dex; see `BRIDGE_METHODS`.
 fn on_init(_env: &mut Env, _this: JObject, status: jint) -> jni::errors::Result<()> {
     let Some(engine) = active() else {
         return Ok(());
@@ -832,14 +738,12 @@ fn on_init(_env: &mut Env, _this: JObject, status: jint) -> jni::errors::Result<
         engine.ready.notify_all();
     }
     match result {
-        // The queue stays in place; replay() drains it once the engine object is stored.
         Ok(()) => {
             if let Err(error) = replay(&engine) {
                 fail_all(&engine, error);
             }
             Ok(())
         }
-        // Nothing will speak: every sink and blocked synthesis settles with the failure.
         Err(error) => {
             fail_all(&engine, error);
             Ok(())
@@ -918,9 +822,6 @@ fn on_error(env: &mut Env, _this: JObject, utterance_id: JString) -> jni::errors
     Ok(())
 }
 
-/// Bound with `RegisterNatives` against the `Bridge` dex; one entry per native method there.
-// jni 0.22.4's `native_method!` expands to the deprecated `AtomicBool::fetch_update`;
-// remove once jni-rs/jni-rs#846 ships in a release.
 #[allow(deprecated)]
 const BRIDGE_METHODS: &[NativeMethod] = &[
     native_method! { fn on_init(status: jint), },
@@ -933,8 +834,6 @@ const BRIDGE_METHODS: &[NativeMethod] = &[
 
 pub(crate) struct NativeBackend;
 
-/// Everything below blocks on JNI for the length of the call; the futures it returns are already
-/// settled, which keeps the `Backend` contract (resolve exactly once, never hang).
 impl Backend for NativeBackend {
     fn init(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
         let result = ensure().and_then(|engine| wait_ready(&engine));
@@ -964,9 +863,6 @@ impl Backend for NativeBackend {
                 if ready && let Some(tts) = state.tts.clone() {
                     tts
                 } else {
-                    // Not ready: the utterance queues and a replay speaks it. An interrupting
-                    // utterance queues too — it cannot start yet — and the entries it displaces
-                    // settle Cancel now, each exactly once.
                     let cleared = if interrupt {
                         std::mem::take(&mut state.queued)
                     } else {
@@ -1001,8 +897,6 @@ impl Backend for NativeBackend {
     fn stop(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
         let result = (|| {
             let engine = ensure()?;
-            // Android's stop flushes its queue without reporting the flushed utterances, so every
-            // sink settles here; the engine's own callbacks find nothing left to fire.
             let (sinks, syntheses) = {
                 let mut state = locked(&engine.state);
                 state.queued.clear();
@@ -1035,12 +929,10 @@ impl Backend for NativeBackend {
     }
 
     fn pause(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
-        // Android's TTS has no pause; a coded failure beats pretending.
         Box::pin(ready(Err(SpeechError::new(ErrorKind::Backend))))
     }
 
     fn resume(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
-        // Android's TTS has no resume either.
         Box::pin(ready(Err(SpeechError::new(ErrorKind::Backend))))
     }
 
@@ -1067,13 +959,9 @@ impl Backend for NativeBackend {
                 let state = locked(&engine.state);
                 (state.tts.clone(), state.context.clone(), state.volume)
             };
-            // Both are stored together at the end of construction; absent only in the brief
-            // window where another thread's construction is still running.
             let (Some(tts), Some(context)) = (tts, context) else {
                 return Err(SpeechError::new(ErrorKind::NotAvailable));
             };
-            // The engine only synthesizes to a file; the cache directory, so the OS evicts what
-            // a hard kill leaves behind.
             let path = engine
                 .vm
                 .attach_current_thread(|env| -> Result<String, SpeechError> {
@@ -1192,7 +1080,6 @@ impl Backend for NativeBackend {
                         .l()?;
                     let mut engines = Vec::new();
                     for_each_element(env, &list, |env, info| {
-                        // EngineInfo exposes public fields, not getters.
                         let name = env
                             .get_field(&info, jni_str!("name"), jni_sig!("Ljava/lang/String;"))?
                             .l()?;
@@ -1341,13 +1228,11 @@ impl Backend for NativeBackend {
     }
 
     fn set_volume(&self, volume: f32) -> BackendFuture<'_, Result<(), SpeechError>> {
-        // The engine takes volume per utterance, in the speak bundle, not up front.
         let result = ensure().map(|engine| locked(&engine.state).volume = Some(volume));
         Box::pin(ready(result))
     }
 
     fn set_silence(&self, ms: u32) -> BackendFuture<'_, Result<(), SpeechError>> {
-        // Spoken as a silent utterance ahead of each queued text; 0 starts immediately.
         let result = ensure().map(|engine| locked(&engine.state).silence_ms = ms);
         Box::pin(ready(result))
     }

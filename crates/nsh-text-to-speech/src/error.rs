@@ -1,36 +1,19 @@
-//! The errors a speech call reports. Each has a stable code; a message says what to do.
-
-/// What went wrong, as a stable code; see [`SpeechError::code`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorKind {
-    /// No speech service on this device or platform, or speech cannot run here.
     NotAvailable,
-    /// No TTS engine is installed (Android: install one first).
     EngineMissing,
-    /// The voice is unknown or not installed on this device.
     VoiceNotFound,
-    /// The platform rejected the language tag.
     LanguageNotSupported,
-    /// The language's voice data needs downloading (Android `LANG_MISSING_DATA`).
     LanguageMissingData,
-    /// Pause or resume applied to an idle or unpaused synthesizer.
     NotSpeaking,
-    /// An argument is empty or out of range, such as blank text or a rate past 1.0.
     InvalidArgument,
-    /// A second concurrent `synthesize` while one runs.
     Busy,
-    /// The utterance was stopped before it finished.
     Cancelled,
-    /// The platform failed to synthesize (the web's `onerror`, a Windows synthesis fault).
     SynthesisFailed,
-    /// The platform's speech service failed some other way; `status` holds its own code.
     Backend,
 }
 
-/// A failed speech call.
-///
-/// `Display` names the code and the message. Neither holds the spoken text or any user data.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{}", .kind.message())]
 pub struct SpeechError {
@@ -39,41 +22,34 @@ pub struct SpeechError {
 }
 
 impl SpeechError {
-    /// An error of `kind`, with no platform status.
     pub fn new(kind: ErrorKind) -> Self {
         Self { kind, status: None }
     }
 
-    /// The same error, carrying the platform's own status code.
     #[must_use]
     pub fn with_status(mut self, status: i64) -> Self {
         self.status = Some(status);
         self
     }
 
-    /// What went wrong.
     pub fn kind(&self) -> ErrorKind {
         self.kind
     }
 
-    /// The platform's status code, when the platform gave one.
     pub fn status(&self) -> Option<i64> {
         self.status
     }
 
-    /// The stable code, such as `ERR_TTS_CANCELLED`. Apps match on this.
     pub fn code(&self) -> &'static str {
         self.kind.code()
     }
 
-    /// What to do about it, in one sentence.
     pub fn message(&self) -> &'static str {
         self.kind.message()
     }
 }
 
 impl ErrorKind {
-    /// The stable code of this kind.
     pub fn code(self) -> &'static str {
         match self {
             ErrorKind::NotAvailable => "ERR_TTS_NOT_AVAILABLE",
@@ -90,7 +66,6 @@ impl ErrorKind {
         }
     }
 
-    /// What to do about it, in one sentence.
     pub fn message(self) -> &'static str {
         match self {
             ErrorKind::NotAvailable => {

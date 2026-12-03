@@ -1,7 +1,6 @@
 import { mount, signal, Text, View } from "nsh";
 import { Speech, SpeechError } from "./src";
 
-/** The device's own voice, through the Rust crate. */
 const speech = new Speech();
 
 const status = signal("idle");

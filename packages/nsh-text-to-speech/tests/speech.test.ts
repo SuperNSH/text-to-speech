@@ -1,7 +1,6 @@
 import { expect, test } from "nsh/test";
 import { memoryBackend, Speech, speechError, type SpeechBackend } from "../src";
 
-/** Lets a backend answer and the events it fires reach the listeners, which run in later turns. */
 async function delivered(): Promise<void> {
   for (let turn = 0; turn < 4; turn += 1) await Promise.resolve();
 }
@@ -135,7 +134,6 @@ test("stop_clears_the_queue", async () => {
   await speech.stop();
   await expect(first).rejects.toMatchObject({ code: "ERR_TTS_CANCELLED" });
   await expect(second).rejects.toMatchObject({ code: "ERR_TTS_CANCELLED" });
-  // The queued utterance never fired a start; each utterance saw exactly one cancel.
   expect(seen).toEqual(["start 1", "cancel 1", "cancel 2"]);
   expect(await speech.isSpeaking()).toBe(false);
   expect(backend.finishUtterance()).toBe(false);
@@ -231,7 +229,6 @@ test("language_matching_ignores_case", async () => {
   expect(await speech.isLanguageAvailable("en-US")).toBe(true);
   expect(await speech.isLanguageAvailable("en-us")).toBe(true);
   expect(await speech.isLanguageAvailable("EN-us")).toBe(true);
-  // An unlisted tag stays unavailable, whatever its case.
   expect(await speech.isLanguageAvailable("de-DE")).toBe(false);
 });
 
@@ -331,7 +328,6 @@ test("error_codes_are_stable_and_unique", async () => {
     ["ERR_TTS_BUSY", busy],
     ["ERR_TTS_CANCELLED", stopped],
   ];
-  // Each rejects now, before its turn below: marked, so none is an unhandled rejection.
   for (const [, failure] of failures) failure.catch(() => {});
   for (const [code, failure] of failures) {
     await expect(failure).rejects.toMatchObject({ code });
@@ -381,6 +377,5 @@ test("engines_and_languages_read_a_failed_list_as_empty", async () => {
   const speech = new Speech({ backend });
   expect(await speech.engines()).toEqual([]);
   expect(await speech.languages()).toEqual([]);
-  // No list means no voice to find: availability still settles, as false.
   expect(await speech.isLanguageAvailable("en-US")).toBe(false);
 });
