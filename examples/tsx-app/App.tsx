@@ -1,7 +1,7 @@
 import { mount, signal, Text, View } from "nsh";
-import { Speech, SpeechError } from "./src";
+import { memoryBackend, Speech, SpeechError } from "nsh-text-to-speech";
 
-const speech = new Speech();
+const speech = new Speech({ backend: memoryBackend() });
 
 const status = signal("idle");
 

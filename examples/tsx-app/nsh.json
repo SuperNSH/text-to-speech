@@ -1,0 +1,11 @@
+{
+  "name": "nsh-text-to-speech tsx",
+  "id": "dev.supernsh.texttospeech.tsx",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "App.tsx",
+  "capabilities": {},
+  "dependencies": {
+    "nsh-text-to-speech": { "path": "../.." }
+  }
+}

@@ -1,4 +1,10 @@
-target/
+/target
 .nsh/
+node_modules/
+*.log
+examples/*/Cargo.lock
+examples/*/nsh.lock
 .DS_Store
+.zcode/
+.agents/
 .refs/

@@ -8,7 +8,7 @@ import {
   type MemorySpeech,
   type UtteranceEvent,
   type Voice,
-} from "../../packages/nsh-text-to-speech/src";
+} from "nsh-text-to-speech";
 
 const MEMORY_VOICES: Voice[] = [
   { id: "memory-voice", name: "Memory voice", language: "en-US", networkRequired: false, installed: true },

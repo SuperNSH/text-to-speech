@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { asSpeechError, speechError, SpeechError, type SpeechErrorCode } from "../src";
+import { asSpeechError, speechError, SpeechError, type SpeechErrorCode } from "nsh-text-to-speech";
 
 const CODES: SpeechErrorCode[] = [
   "ERR_TTS_NOT_AVAILABLE",
