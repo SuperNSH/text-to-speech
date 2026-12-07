@@ -10,6 +10,8 @@ Hard rules for humans and coding agents in this repo.
 - Dead code is deleted. No speculative abstractions.
 - Every behaviour change needs a test. A test is seen to fail once before it counts.
 - An operation resolves exactly once: success, a coded failure, or a cancel. It never hangs.
+- The Rust crate and the TSX module are one API. A name, error code or behavior change lands in both, with a test in both.
+- The platform layers compile in `cross-check`; device behavior is manual and belongs in `docs/parity.md`, not in a README claim.
 - Status claims in README and docs must match what CI runs. A claim with no passing run is unverified.
 
 ## Releasing

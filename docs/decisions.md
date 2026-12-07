@@ -6,7 +6,7 @@ None.
 
 ## Decided
 
-1. **NSH version: 0.8.0, pinned.** `nsh-core = "0.8.0"` matches the CLI CI installs (`NSH_VERSION: v0.8.0`), so what CI compiles is what a developer runs. The pin moved from 0.4.0 to 0.5.0 on 2026-11-12, to 0.5.1 on 2026-11-16, to 0.6.0 on 2026-11-18, to 0.7.1 on 2026-11-25, and to 0.8.0 on 2026-12-02.
+1. **NSH version: 0.8.1, pinned.** `nsh-core = "0.8.1"` matches the CLI CI installs (`NSH_VERSION: v0.8.1`), so what CI compiles is what a developer runs. The pin moved from 0.4.0 to 0.5.0 on 2026-11-12, to 0.5.1 on 2026-11-16, to 0.6.0 on 2026-11-18, to 0.7.1 on 2026-11-25, to 0.8.0 on 2026-12-02, and to 0.8.1 on 2026-12-08.
 2. **Library choice: the platform speech engines behind our own `Speech` API, with flutter_tts's names.** flutter_tts and react-native-tts are the API references, tts-rs the per-platform technique reference; no third-party engine is bundled.
 3. **Platforms in scope: apple, android, windows, linux, web.** The five targets the NSH capability set ships; every other target gets `ERR_TTS_NOT_AVAILABLE` through the unsupported backend.
 
@@ -18,3 +18,4 @@ The five reference repos were cloned into `.refs/` (git-ignored) for this workfl
 7. **Language tags match case-insensitively, per BCP 47.** BCP 47 tags are case-insensitive, so `en-us` and `en-US` are one language, in Rust and in TS (`language_matching_ignores_case`).
 8. **The demo app ships from `examples/demo`.** CI packages it for nine platforms on every push to `master`, replaces the unsigned `latest` release with those builds, and serves its web build on Pages at https://supernsh.github.io/text-to-speech/, replacing the static status page (`site/` and `pages.yml` are gone).
 9. **`wasm32-wasip1` joins the cross job.** It is an unsupported target, so the cross job is where the not-available path and its test compile; nothing runs there.
+10. **The unified root layout.** The crate is the root package, TypeScript lives in `tsx/`, and the demo, TSX test app and Rust example live under `examples/`. The old `crates/` and `packages/` trees are gone; `nsh.json` points at `tsx/`, and each example depends on the root by path.

@@ -4,9 +4,9 @@ Read text aloud from one Rust crate and one TypeScript package, with the same AP
 
 ## What this repo delivers
 
-- `crates/nsh-text-to-speech`: one `Speech` type over the platform speech engines — `AVSpeechSynthesizer` on Apple, `android.speech.tts` over JNI on Android, `Windows.Media.SpeechSynthesis` on Windows, speech-dispatcher over SSIP on Linux, the Web Speech API on wasm.
-- `packages/nsh-text-to-speech`: the same API as a TypeScript `Speech` class, plus a `memoryBackend` for tests. Rust keeps snake_case, TS camelCase; names and behavior are otherwise identical.
-- The layout mirrors SuperNSH/biometrics: a workspace with `crates/` and `packages/`, a `FakeBackend` in Rust, a `memoryBackend` in TS, and the same test names in both languages.
+- `src/`: one `Speech` type over the platform speech engines — `AVSpeechSynthesizer` on Apple, `android.speech.tts` over JNI on Android, `Windows.Media.SpeechSynthesis` on Windows, speech-dispatcher over SSIP on Linux, the Web Speech API on wasm.
+- `tsx/`: the same API as a TypeScript `Speech` class, plus a `memoryBackend` for tests. Rust keeps snake_case, TS camelCase; names and behavior are otherwise identical.
+- The layout mirrors SuperNSH/biometrics and wake-lock: a root package with `src/`, `tsx/` and `tests/`, a `FakeBackend` in Rust, a `memoryBackend` in TS, and the same test names in both languages.
 - The names follow Flutter's `flutter_tts` (`FlutterTts` maps to `Speech`); react-native-tts supplies the event names. [parity.md](parity.md) records every mapping.
 
 Every operation resolves exactly once — success, a coded failure, or a cancel — and never hangs. Errors carry stable `ERR_TTS_*` codes an app can match on.
@@ -15,10 +15,10 @@ Every operation resolves exactly once — success, a coded failure, or a cancel 
 
 Each criterion is stated as the gate that proves it. The gates are the jobs this workflow configures in `.github/workflows/ci.yml`; a criterion counts only after that gate has a green run on `master`.
 
-- `cargo fmt --all -- --check` passes (the format job).
-- `cargo clippy --all-targets -- -D warnings` and `cargo test --all-targets` pass on `ubuntu-latest`, `macos-latest` and `windows-latest` (the rust matrix job). This runs the linux bridge natively on ubuntu, the windows bridge natively on windows, and the apple bridge on macOS.
+- `cargo fmt --all -- --check` passes at the root and in `examples/rust-app` (the format job).
+- `cargo clippy -p nsh-text-to-speech --all-targets --all-features -- -D warnings` and `cargo test -p nsh-text-to-speech --all-features` pass on `ubuntu-latest`, `macos-latest` and `windows-latest` (the rust matrix job), and `cargo clippy` and `cargo test` pass in `examples/rust-app`. This runs the linux bridge natively on ubuntu, the windows bridge natively on windows, and the apple bridge on macOS.
 - Clippy with `-D warnings` passes for `aarch64-apple-ios` and `aarch64-apple-ios-sim` on a macOS runner, and for `aarch64-linux-android`, `wasm32-unknown-unknown` and `wasm32-wasip1` on an ubuntu runner (the cross job). Those targets are compile-checked only; no CI runner executes them. `wasm32-wasip1` is the unsupported target, and the cross job is where its not-available path and test compile.
-- `nsh check`, `nsh build` and `nsh test` pass for `packages/nsh-text-to-speech` and for `examples/demo` (the typescript job), and the builds print no warning.
+- `nsh check`, `nsh build` and `nsh test` pass in `examples/tsx-app`, and `nsh check` passes in `examples/demo` (the typescript job), and the builds print no warning.
 - Every test in the edge-case table below exists in both languages under the same name and passes in those gates.
 
 ## Errors
@@ -75,7 +75,7 @@ One row per named test in the frozen contract. *Both* means the test exists unde
 | The eleven codes are stable and pairwise distinct | `error_codes_are_stable_and_unique` | both, plus `errors.test.ts` (TS) asserting the eleven strings |
 | `voices()` answers an empty list both when the platform has none and when the list call fails | `missing_voice_list_is_empty` | both |
 
-The TS memory backend has its own suite in `packages/nsh-text-to-speech/tests/memory.test.ts`.
+The TS memory backend has its own suite in `examples/tsx-app/tests/memory.test.ts`.
 
 ## Platforms
 
