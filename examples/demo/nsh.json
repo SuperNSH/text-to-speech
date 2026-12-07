@@ -3,6 +3,9 @@
   "id": "dev.supernsh.texttospeech.demo",
   "version": "0.1.0",
   "build": 1,
-  "rust": "../../crates/nsh-text-to-speech",
-  "capabilities": {}
+  "entry": "App.tsx",
+  "capabilities": {},
+  "dependencies": {
+    "nsh-text-to-speech": { "path": "../.." }
+  }
 }

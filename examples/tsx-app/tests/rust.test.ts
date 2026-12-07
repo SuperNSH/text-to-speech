@@ -1,6 +1,6 @@
 import { expect, test } from "nsh/test";
 import type { NativeUtteranceEvent } from "nsh-text-to-speech/native";
-import { bufferEarly, takeHeld } from "../src/rust";
+import { bufferEarly, takeHeld } from "nsh-text-to-speech/rust";
 
 function event(utteranceId: number, kind: string, extra: Partial<NativeUtteranceEvent> = {}): NativeUtteranceEvent {
   return { utteranceId, kind, ...extra };

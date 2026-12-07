@@ -570,6 +570,7 @@ mod tests {
     #[test]
     #[cfg(target_vendor = "apple")]
     fn the_platform_backend_answers_queries_without_audio() {
+        let _turn = crate::platform::test_turn();
         let native = Instance::new(NativeSpeech::new().expect("this Apple host has speech"));
         let bound = std::time::Duration::from_secs(30);
         run(async {

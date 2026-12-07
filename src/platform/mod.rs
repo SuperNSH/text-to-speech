@@ -2,6 +2,9 @@
 mod android;
 #[cfg(target_vendor = "apple")]
 mod apple;
+
+#[cfg(all(test, target_vendor = "apple"))]
+pub(crate) use apple::test_turn;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(not(any(
@@ -60,6 +63,9 @@ mod tests {
     ))]
     fn the_host_backend_settles_without_audio() {
         use std::time::Duration;
+
+        #[cfg(target_vendor = "apple")]
+        let _turn = test_turn();
 
         fn run<F: std::future::Future>(future: F) -> F::Output {
             tokio::runtime::Builder::new_current_thread()

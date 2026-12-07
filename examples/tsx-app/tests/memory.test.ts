@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { memoryBackend, type UtteranceEvent, type Voice } from "../src";
+import { memoryBackend, type UtteranceEvent, type Voice } from "nsh-text-to-speech";
 
 const VOICES: Voice[] = [
   { id: "v1", name: "Samantha", language: "en-US", networkRequired: false, installed: true },

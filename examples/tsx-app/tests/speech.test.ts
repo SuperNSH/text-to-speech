@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { memoryBackend, Speech, speechError, type SpeechBackend } from "../src";
+import { memoryBackend, Speech, speechError, type SpeechBackend } from "nsh-text-to-speech";
 
 async function delivered(): Promise<void> {
   for (let turn = 0; turn < 4; turn += 1) await Promise.resolve();
