@@ -87,6 +87,6 @@ The TS memory backend has its own suite in `examples/tsx-app/tests/memory.test.t
 | Linux | speech-dispatcher over SSIP (`ssip-client-async`) | Speak, stop, pause, resume; rate, pitch, volume; the server's language list; progress is start/finish/cancel only, because the bridge never requests SSIP index marks (word indices are not character locations, so they cannot fill `location`/`length` honestly) | Mapping tests run in the rust matrix on `ubuntu-latest` |
 | Web (wasm) | Web Speech API (`speechSynthesis`) | Speak with queue or cancel; the voice list; `onerror` to `SynthesisFailed`; `onboundary` progress | Mapping tests compile in the cross job (`wasm32-unknown-unknown`) and run only in a browser runner, which this CI does not have |
 
-Any other target gets the unsupported backend, and every call answers `ERR_TTS_NOT_AVAILABLE`.
+Any other target has no speech backend: `Speech::new()` returns `ERR_TTS_NOT_AVAILABLE`, and the TSX `Speech` constructor throws that code.
 
 Honest limits: the android and web mapping tests compile under the cross job and run only on device or browser runners, which this CI does not have. The unsupported-target check compiles for `wasm32-wasip1` and runs nowhere. No gate anywhere plays audio; what a speaker does is the platform's behavior and is not seen here. The demo app's builds are unsigned.
