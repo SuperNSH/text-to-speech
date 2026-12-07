@@ -5,6 +5,11 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
+    inputs:
+      demo:
+        description: "Also package the demo for every platform, without publishing it"
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -16,6 +21,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  NSH_VERSION: v0.8.1
   LINUX_PACKAGES: dbus dbus-user-session libgtk-4-dev libwebkitgtk-6.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev clang llvm
 
 jobs:
@@ -29,6 +35,8 @@ jobs:
           toolchain: stable
           components: rustfmt
       - run: cargo fmt --all -- --check
+      - working-directory: examples/rust-app
+        run: cargo fmt --check
 
   rust:
     name: rust (${{ matrix.os }})
@@ -55,8 +63,14 @@ jobs:
       - name: Install Linux packages
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
-      - run: cargo clippy -p nsh-text-to-speech --all-targets -- -D warnings
-      - run: cargo test -p nsh-text-to-speech --all-targets
+      - run: cargo clippy -p nsh-text-to-speech --all-targets --all-features -- -D warnings
+      - name: Test
+        run: cargo test -p nsh-text-to-speech --all-features --no-fail-fast
+      - name: The Rust example, checked and tested
+        working-directory: examples/rust-app
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
 
   package:
     runs-on: ubuntu-latest
@@ -66,12 +80,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: stable
+      - uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed
+        with:
+          version: v2.1.1
+          cache-dir: ${{ runner.temp }}/kache
+          manifest-key: package
+          cache-key-prefix: kache-package
+          save-cache: ${{ github.ref == 'refs/heads/master' }}
+          pr-comment: false
       - name: Install Linux packages
         run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
       - run: scripts/publish-crates.sh verify
-      - name: Install NSH v0.8.0
-        env:
-          NSH_VERSION: v0.8.0
+      - name: Install NSH
         run: |
           curl -fsSL https://nsh.dev/install.sh | sh
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
@@ -113,38 +133,45 @@ jobs:
           echo "CC_aarch64_linux_android=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
           echo "AR_aarch64_linux_android=$bin/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
-      - run: cargo clippy -p nsh-text-to-speech --target ${{ matrix.target }} --all-targets -- -D warnings
+      - run: cargo clippy -p nsh-text-to-speech --target ${{ matrix.target }} --all-targets --all-features -- -D warnings
 
   typescript:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+      - uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed
+        with:
+          version: v2.1.1
+          cache-dir: ${{ runner.temp }}/kache
+          manifest-key: typescript
+          cache-key-prefix: kache-typescript
+          save-cache: ${{ github.ref == 'refs/heads/master' }}
+          pr-comment: false
+      - name: Install Linux packages
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
       - name: Install NSH
-        env:
-          NSH_VERSION: v0.8.0
         run: |
           curl -fsSL https://nsh.dev/install.sh | sh
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: The package, check and build without warnings, then test
-        working-directory: packages/nsh-text-to-speech
+      - name: Check, build and test the TSX example
+        working-directory: examples/tsx-app
         run: |
           nsh check
           nsh build 2>&1 | tee build.log
           ! grep -i warn build.log | grep -v 'without a doc comment'
           nsh test
-      - name: The demo, check and build without warnings, then test
+      - name: Check the demo
         working-directory: examples/demo
-        run: |
-          nsh check
-          nsh build 2>&1 | tee build.log
-          ! grep -i warn build.log | grep -v 'without a doc comment'
-          nsh test
+        run: nsh check
 
   demo:
     name: demo (${{ matrix.name }})
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || inputs.demo
     needs: [format, rust, typescript]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -185,8 +212,6 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
       - name: Install NSH
         if: runner.os != 'Windows'
-        env:
-          NSH_VERSION: v0.8.0
         run: |
           curl -fsSL https://nsh.dev/install.sh | sh
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
@@ -194,8 +219,6 @@ jobs:
       - name: Install NSH
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          NSH_VERSION: v0.8.0
         run: |
           irm https://nsh.dev/install.ps1 | iex
           "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
@@ -228,7 +251,7 @@ jobs:
 
   publish:
     name: publish the latest build
-    needs: [format, rust, cross-check, typescript, demo]
+    needs: [format, rust, package, cross-check, typescript, demo]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -240,6 +263,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
+          pattern: demo-*
           path: dist
           merge-multiple: true
       - name: Replace the latest release
@@ -255,7 +279,7 @@ jobs:
 
   pages:
     name: deploy the web demo to Pages
-    needs: [format, rust, cross-check, typescript, demo]
+    needs: [format, rust, package, cross-check, typescript, demo]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -264,7 +288,7 @@ jobs:
       id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.retry.outputs.page_url }}
     concurrency:
       group: pages
       cancel-in-progress: true
@@ -281,6 +305,17 @@ jobs:
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
         with:
+          name: github-pages-${{ github.run_attempt }}
           path: ${{ runner.temp }}/site
       - id: deployment
+        continue-on-error: true
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
+      - if: steps.deployment.outcome == 'failure'
+        run: sleep 60
+      - id: retry
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}

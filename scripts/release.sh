@@ -37,7 +37,7 @@ published() {
 
 check() {
   local lines on newest oldest v
-  lines=$(index "${CRATES[${#CRATES[@]} - 1]}") || exit 2
+  lines=$(index "${CRATES[0]}") || exit 2
   on=$(grep -oE '"vers":"[^"]+"' <<< "$lines" | cut -d'"' -f4 | sort -V || true)
   [ -n "$on" ] || return 0
   newest=$(tail -1 <<< "$on")
@@ -56,7 +56,7 @@ check() {
 
 bump() {
   python3 - "$1" "${CRATES[@]}" <<'PY'
-import glob, json, re, sys
+import re, sys
 new, crates = sys.argv[1], sys.argv[2:]
 minor = ".".join(new.split(".")[:2])
 def edit(path, f):
@@ -69,19 +69,15 @@ def edit(path, f):
         open(path, "w", encoding="utf-8").write(text)
 names = "|".join(map(re.escape, sorted(crates, key=len, reverse=True)))
 def manifest(text):
+    # [package] and [workspace.package] versions, then the sibling crates' path requirements.
     text = re.sub(r'(?ms)^(\[(?:workspace\.)?package\][^\[]*?^version = )"[^"]*"', rf'\g<1>"{new}"', text)
     return re.sub(rf'(?m)^((?:{names}) = \{{[^}}\n]*\bpath = [^}}\n]*\bversion = )"[^"]*"', rf'\g<1>"{new}"', text)
-for path in ["Cargo.toml", *glob.glob("crates/*/Cargo.toml")]:
-    edit(path, manifest)
-version_field = lambda t: re.sub(r'(?m)^(  "version": )"[^"]*"', rf'\g<1>"{new}"', t, count=1)
-for path in ["nsh.json", *glob.glob("packages/*/package.json")]:
-    edit(path, version_field)
+edit("Cargo.toml", manifest)
 def snippets(text):
     text = re.sub(rf'(?m)^((?:{names}) = )"[0-9][^"]*"', rf'\g<1>"{minor}"', text)
     text = re.sub(rf'(?m)^((?:{names}) = \{{ version = )"[0-9][^"]*"', rf'\g<1>"{minor}"', text)
     return re.sub(rf'("(?:{names})": )"\^[0-9][^"]*"', rf'\g<1>"^{new}"', text)
-for path in ["README.md", *glob.glob("docs/getting-started.md")]:
-    edit(path, snippets)
+edit("README.md", snippets)
 PY
   local crate v
   for crate in "${CRATES[@]}"; do

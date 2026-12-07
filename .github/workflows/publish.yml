@@ -37,11 +37,6 @@ jobs:
         run: |
           version=${TAG#v}
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "$TAG is not a version tag"; exit 1; }
-          for f in packages/*/package.json; do
-            [ -f "$f" ] || continue
-            v=$(jq -er .version "$f")
-            [ "$v" = "$version" ] || { echo "$f is $v, not $version"; exit 1; }
-          done
           grep -qE "^## \[?${version//./\\.}(\]| )" CHANGELOG.md || { echo "CHANGELOG.md has no $version entry"; exit 1; }
           echo "VERSION=$version" >> "$GITHUB_ENV"
 

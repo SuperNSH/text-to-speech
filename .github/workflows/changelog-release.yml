@@ -54,6 +54,11 @@ jobs:
             echo "should_publish=$should_publish"
           } | tee -a "$GITHUB_OUTPUT"
 
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        if: steps.plan.outputs.tagged == 'false'
+        with:
+          toolchain: stable
+
       - name: Bump, tag and push
         if: steps.plan.outputs.tagged == 'false'
         env:
