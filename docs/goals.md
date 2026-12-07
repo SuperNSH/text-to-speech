@@ -18,7 +18,7 @@ Each criterion is stated as the gate that proves it. The gates are the jobs this
 - `cargo fmt --all -- --check` passes at the root and in `examples/rust-app` (the format job).
 - `cargo clippy -p nsh-text-to-speech --all-targets --all-features -- -D warnings` and `cargo test -p nsh-text-to-speech --all-features` pass on `ubuntu-latest`, `macos-latest` and `windows-latest` (the rust matrix job), and `cargo clippy` and `cargo test` pass in `examples/rust-app`. This runs the linux bridge natively on ubuntu, the windows bridge natively on windows, and the apple bridge on macOS.
 - Clippy with `-D warnings` passes for `aarch64-apple-ios` and `aarch64-apple-ios-sim` on a macOS runner, and for `aarch64-linux-android`, `wasm32-unknown-unknown` and `wasm32-wasip1` on an ubuntu runner (the cross job). Those targets are compile-checked only; no CI runner executes them. `wasm32-wasip1` is the unsupported target, and the cross job is where its not-available path and test compile.
-- `nsh check`, `nsh build` and `nsh test` pass in `examples/tsx-app`, and `nsh check` passes in `examples/demo` (the typescript job), and the builds print no warning.
+- `nsh check`, `nsh build` and `nsh test` pass in `examples/tsx-app`, and `nsh check` and `nsh test` pass in `examples/demo` (the typescript job), and the builds print no warning.
 - Every test in the edge-case table below exists in both languages under the same name and passes in those gates.
 
 ## Errors

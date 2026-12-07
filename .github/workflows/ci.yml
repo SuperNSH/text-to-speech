@@ -165,9 +165,11 @@ jobs:
           nsh build 2>&1 | tee build.log
           ! grep -i warn build.log | grep -v 'without a doc comment'
           nsh test
-      - name: Check the demo
+      - name: Check and test the demo
         working-directory: examples/demo
-        run: nsh check
+        run: |
+          nsh check
+          nsh test
 
   demo:
     name: demo (${{ matrix.name }})

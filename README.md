@@ -108,7 +108,7 @@ mount(App);
 
 `error.code` carries the same stable `ERR_TTS_*` codes as Rust. Events arrive through `addEventListener` under react-native-tts's five names, `tts-start` through `tts-error`.
 
-`examples/demo` is a complete app built on the package. `examples/tsx-app` holds the TSX example and `nsh test` suite, and `examples/rust-app` holds the Rust example and headless test.
+`examples/demo` is a complete app built on the package and carries its own `nsh test` suite. `examples/tsx-app` holds the TSX example and unit test suite, and `examples/rust-app` holds the Rust example and headless test.
 
 ## Platform support
 
@@ -128,7 +128,7 @@ CI compiles the Android and web bridges for their targets; it has no device or b
 - `src/`: the Rust crate and native module. `lib.rs` registers the `nsh-text-to-speech/native` module; `speech.rs`, `backend.rs`, `options.rs`, `error.rs` and `fake.rs` hold the API, the backend trait and the scripted test backend; `src/platform/` holds the apple, android, windows, linux, web and unsupported bridges.
 - `tsx/`: the TypeScript module (`index.ts`, `speech.ts`, `rust.ts`, `backend.ts`, `memory.ts`, `options.ts`, `errors.ts`).
 - `tests/`: the Rust integration suite (`speech.rs`).
-- `examples/demo/`: the NSH demo app packaged for all nine targets.
+- `examples/demo/`: the NSH demo app, its `nsh test` suite, and the nine-target package.
 - `examples/tsx-app/`: the TSX example and `nsh test` suite.
 - `examples/rust-app/`: the Rust example and `nsh_testing::Headless` test.
 - `docs/`: `brief.md`, `goals.md`, `decisions.md`, `parity.md` and `audit.md`.
@@ -149,7 +149,7 @@ CI runs on every push to `master` and on pull requests:
 - **Rust** on Linux, macOS and Windows: Clippy with `-D warnings` over all targets and the test suite for `nsh-text-to-speech`, plus Clippy and the tests in `examples/rust-app`.
 - **Package**: `scripts/publish-crates.sh verify` and `scripts/check-nsh-add.sh`, which installs the packaged `.crate` into a fresh TSX app with `nsh add --path` and checks the `Speech`, `rustBackend` and `memoryBackend` exports.
 - **Cross-check** for iOS, the iOS simulator, Android, wasm and wasip1: Clippy for each target, which compiles each platform's code. `wasm32-wasip1` is the unsupported target, so its not-available path and test compile here.
-- **TypeScript**: `nsh check`, `nsh build` with no warnings, and `nsh test` in `examples/tsx-app`, plus `nsh check` in `examples/demo`.
+- **TypeScript**: `nsh check`, `nsh build` with no warnings, and `nsh test` in `examples/tsx-app`, plus `nsh check` and `nsh test` in `examples/demo`.
 
 On pushes to `master` only, after those jobs:
 
