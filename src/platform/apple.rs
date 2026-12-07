@@ -700,6 +700,12 @@ fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
     held.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[cfg(test)]
+pub(crate) fn test_turn() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn init_answer(voices: &[Voice]) -> Result<(), SpeechError> {
     if voices.is_empty() {
         Err(SpeechError::new(ErrorKind::EngineMissing))
@@ -1013,12 +1019,10 @@ mod tests {
 
     use super::*;
 
-    static RUNTIME_TURN: Mutex<()> = Mutex::new(());
-
     const CALL_BOUND: Duration = Duration::from_secs(45);
 
     fn my_turn() -> MutexGuard<'static, ()> {
-        lock(&RUNTIME_TURN)
+        super::test_turn()
     }
 
     fn drive<T>(future: impl Future<Output = T>) -> T {
@@ -1425,6 +1429,7 @@ mod tests {
 
     #[test]
     fn advance_on_an_idle_runtime_changes_nothing() {
+        let _turn = my_turn();
         let (commands, _inbox) = channel();
         let (events, reported) = channel();
         drop(reported);
@@ -1438,6 +1443,7 @@ mod tests {
 
     #[test]
     fn an_empty_utterance_takes_the_speak_path_without_audio() {
+        let _turn = my_turn();
         let (commands, _inbox) = channel();
         let (events, reported) = channel();
         drop(reported);
