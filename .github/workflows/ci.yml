@@ -161,9 +161,13 @@ jobs:
       - name: Check, build and test the TSX example
         working-directory: examples/tsx-app
         run: |
+          set -o pipefail
           nsh check
           nsh build 2>&1 | tee build.log
-          ! grep -i warn build.log | grep -v 'without a doc comment'
+          if grep -i warn build.log | grep -v 'without a doc comment'; then
+            echo "::error::nsh build produced warnings"
+            exit 1
+          fi
           nsh test
       - name: Check and test the demo
         working-directory: examples/demo

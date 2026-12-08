@@ -119,7 +119,7 @@ mount(App);
 | Windows | `Windows.Media.SpeechSynthesis` | Voices; rate, pitch, volume; synthesis to WAV; synthesis faults as `ERR_TTS_SYNTHESIS_FAILED` |
 | Linux | speech-dispatcher over SSIP | Speak, stop, pause, resume; rate, pitch, volume; the server's language list |
 | Web | Web Speech API | Queue or cancel; voice list; `onerror`, `onboundary` progress |
-| Anything else | none | Every call answers `ERR_TTS_NOT_AVAILABLE` |
+| Anything else | none | No backend: `Speech::new()` fails with `ERR_TTS_NOT_AVAILABLE` |
 
 CI compiles the Android and web bridges for their targets; it has no device or browser runner, so their runtime behavior stays unverified here. No CI job plays audio. The demo builds are unsigned.
 
