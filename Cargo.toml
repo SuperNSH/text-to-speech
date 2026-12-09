@@ -1,7 +1,7 @@
 [package]
 name = "nsh-text-to-speech"
 description = "Read text aloud: speech synthesis for Native Shell apps, from AVSpeechSynthesizer and Android's TextToSpeech to Speech Dispatcher and the Web Speech API"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/SuperNSH/text-to-speech"
