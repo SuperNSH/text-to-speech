@@ -21,7 +21,7 @@ In the app's directory:
 nsh add nsh-text-to-speech
 ```
 
-Needs NSH 0.8.1 or later.
+Needs NSH 0.9.0 or later.
 
 The TSX imports are `nsh-text-to-speech`, `nsh-text-to-speech/rust` and `nsh-text-to-speech/memory`.
 
