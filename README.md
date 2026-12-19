@@ -50,7 +50,7 @@ Add the crate to `Cargo.toml`:
 
 ```toml
 [dependencies]
-nsh-text-to-speech = "0.2"
+nsh-text-to-speech = "0.3"
 ```
 
 ```rust
