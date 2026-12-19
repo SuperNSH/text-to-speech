@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.0] - 2026-12-18
+
+- Require NSH 0.10.1.
+
 ## [0.2.0] - 2026-12-09
 
 - Move to the unified root layout: the crate is the root package, TypeScript lives in `tsx/`, the examples live under `examples/`, and each example depends on the root by path.
