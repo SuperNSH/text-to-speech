@@ -9,7 +9,7 @@ Each row names the CI gate that proves it, from the jobs in `.github/workflows/c
 | Capability | Gate that proves it | Status |
 |---|---|---|
 | Rust crate: clippy clean, suite green on Linux, macOS and Windows | rust matrix: `cargo clippy -p nsh-text-to-speech --all-targets --all-features -- -D warnings`, `cargo test -p nsh-text-to-speech --all-features` | runs on every push and pull request |
-| Apple, iOS-simulator, Android and wasm bridges compile; the unsupported-target path compiles for wasip1 | cross job: clippy for `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `aarch64-linux-android`, `wasm32-unknown-unknown`, `wasm32-wasip1` | runs on every push and pull request |
+| Apple, iOS-simulator, Android and wasm bridges compile; the unsupported-target path compiles for wasip1 | clippy for `aarch64-apple-ios`, `aarch64-apple-ios-sim` (rust job, macOS), `aarch64-linux-android`, `wasm32-unknown-unknown`, `wasm32-wasip1` (cross job) | runs on every push and pull request |
 | TS example app and demo: type-check, build with no warning, suites green | typescript job: `nsh check`, `nsh build`, `nsh test` in `examples/tsx-app`, and `nsh check` and `nsh test` in `examples/demo` | runs on every push and pull request |
 | Workspace formatting | format job: `cargo fmt --all -- --check` and `cargo fmt --check` in `examples/rust-app` | runs on every push and pull request |
 | The speech behaviors in the tables below | the named tests, in `cargo test -p nsh-text-to-speech` and `nsh test` | runs on every push and pull request |

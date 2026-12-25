@@ -21,6 +21,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # why: debug info fills the runner's disk and bloats the build caches.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  # why: kache stores test programs unless this is 0, and its action ignores `cache-executables: false`.
+  KACHE_CACHE_EXECUTABLES: "0"
   NSH_VERSION: v0.11.0
   LINUX_PACKAGES: dbus dbus-user-session libgtk-4-dev libwebkitgtk-6.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev clang llvm
 
@@ -52,17 +56,21 @@ jobs:
         with:
           toolchain: stable
           components: clippy
-      - uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed
-        with:
-          version: v2.1.1
-          cache-dir: ${{ runner.temp }}/kache
-          manifest-key: rust-${{ matrix.os }}
-          cache-key-prefix: kache-rust-${{ matrix.os }}
-          save-cache: ${{ github.ref == 'refs/heads/master' }}
-          pr-comment: false
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-ios,aarch64-apple-ios-sim' || '' }}
       - name: Install Linux packages
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
+      # why: kache saves even when a job fails, and GitHub never replaces a saved cache, so it starts after installs.
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
+        with:
+          version: v2.5.1
+          cache-dir: ${{ runner.temp }}/kache
+          manifest-key: test-${{ matrix.os }}
+          cache-key-prefix: kache-test-${{ matrix.os }}
+          # why: GitHub keeps 10 GB of caches per repository and drops the ones used least recently.
+          max-size: 4GiB
+          save-cache: ${{ github.ref == 'refs/heads/master' }}
+          pr-comment: false
       - run: cargo clippy -p nsh-text-to-speech --all-targets --all-features -- -D warnings
       - name: Test
         run: cargo test -p nsh-text-to-speech --all-features --no-fail-fast
@@ -71,6 +79,10 @@ jobs:
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo test
+      # why: free Macs are scarce, so iOS shares this job instead of waiting for two more.
+      - name: Check for iOS
+        if: runner.os == 'macOS'
+        run: cargo clippy -p nsh-text-to-speech --target aarch64-apple-ios --target aarch64-apple-ios-sim --all-targets --all-features -- -D warnings
 
   package:
     runs-on: ubuntu-latest
@@ -80,16 +92,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: stable
-      - uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed
+      - name: Install Linux packages
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
         with:
-          version: v2.1.1
+          version: v2.5.1
           cache-dir: ${{ runner.temp }}/kache
           manifest-key: package
           cache-key-prefix: kache-package
+          max-size: 2GiB
           save-cache: ${{ github.ref == 'refs/heads/master' }}
           pr-comment: false
-      - name: Install Linux packages
-        run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
       - run: scripts/publish-crates.sh verify
       - name: Install NSH
         run: |
@@ -100,17 +113,12 @@ jobs:
 
   cross-check:
     name: check (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: macos-latest, target: aarch64-apple-ios }
-          - { os: macos-latest, target: aarch64-apple-ios-sim }
-          - { os: ubuntu-latest, target: aarch64-linux-android }
-          - { os: ubuntu-latest, target: wasm32-unknown-unknown }
-          - { os: ubuntu-latest, target: wasm32-wasip1 }
+        target: [aarch64-linux-android, wasm32-unknown-unknown, wasm32-wasip1]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
@@ -118,12 +126,13 @@ jobs:
           toolchain: stable
           components: clippy
           targets: ${{ matrix.target }}
-      - uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
         with:
-          version: v2.1.1
+          version: v2.5.1
           cache-dir: ${{ runner.temp }}/kache
           manifest-key: check-${{ matrix.target }}
           cache-key-prefix: kache-check-${{ matrix.target }}
+          max-size: 2GiB
           save-cache: ${{ github.ref == 'refs/heads/master' }}
           pr-comment: false
       - name: Point cc at the NDK
@@ -143,14 +152,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: stable
-      - uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed
-        with:
-          version: v2.1.1
-          cache-dir: ${{ runner.temp }}/kache
-          manifest-key: typescript
-          cache-key-prefix: kache-typescript
-          save-cache: ${{ github.ref == 'refs/heads/master' }}
-          pr-comment: false
       - name: Install Linux packages
         run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
       - name: Install NSH
@@ -158,6 +159,15 @@ jobs:
           curl -fsSL https://nsh.dev/install.sh | sh
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
+        with:
+          version: v2.5.1
+          cache-dir: ${{ runner.temp }}/kache
+          manifest-key: test-typescript
+          cache-key-prefix: kache-test-typescript
+          max-size: 4GiB
+          save-cache: ${{ github.ref == 'refs/heads/master' }}
+          pr-comment: false
       - name: Check, build and test the TSX example
         working-directory: examples/tsx-app
         run: |
@@ -185,29 +195,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest, target: macos, name: macos-arm64 }
-          - { os: macos-15-intel, target: macos, name: macos-x86_64 }
           - { os: ubuntu-latest, target: linux, name: linux-x86_64 }
           - { os: ubuntu-24.04-arm, target: linux, name: linux-arm64 }
           - { os: windows-latest, target: windows, name: windows-x86_64 }
           - { os: windows-11-arm, target: windows, name: windows-arm64 }
-          - { os: macos-latest, target: ios-simulator, name: ios-simulator }
           - { os: ubuntu-latest, target: android, name: android }
           - { os: ubuntu-latest, target: web, name: web }
-    steps:
+    steps: &demo-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: stable
           targets: ${{ matrix.target == 'android' && 'aarch64-linux-android' || matrix.target == 'web' && 'wasm32-unknown-unknown' || matrix.target == 'ios-simulator' && 'aarch64-apple-ios-sim' || '' }}
-      - uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed
-        with:
-          version: v2.1.1
-          cache-dir: ${{ runner.temp }}/kache
-          manifest-key: demo-${{ matrix.name }}
-          cache-key-prefix: kache-demo-${{ matrix.name }}
-          save-cache: ${{ github.ref == 'refs/heads/master' }}
-          pr-comment: false
       - name: Install the wasm-bindgen CLI that NSH's web runtime needs
         if: matrix.target == 'web'
         uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2
@@ -228,6 +227,16 @@ jobs:
         run: |
           irm https://nsh.dev/install.ps1 | iex
           "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+      # why: kache saves even when a job fails, and GitHub never replaces a saved cache, so it starts after installs.
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
+        with:
+          version: v2.5.1
+          cache-dir: ${{ runner.temp }}/kache
+          manifest-key: demo-${{ matrix.name }}
+          cache-key-prefix: kache-demo-${{ matrix.name }}
+          max-size: 2GiB
+          save-cache: ${{ github.ref == 'refs/heads/master' }}
+          pr-comment: false
       - name: Package
         shell: bash
         working-directory: examples/demo
@@ -255,6 +264,21 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  demo-macos:
+    name: demo (${{ matrix.name }})
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || inputs.demo
+    needs: [format, rust, typescript]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: macos, name: macos-arm64 }
+          - { os: macos-15-intel, target: macos, name: macos-x86_64 }
+          - { os: macos-latest, target: ios-simulator, name: ios-simulator }
+    steps: *demo-steps
+
   publish:
     name: publish the latest build
     needs: [format, rust, package, cross-check, typescript, demo]
@@ -266,7 +290,7 @@ jobs:
     concurrency:
       group: publish-latest
       cancel-in-progress: false
-    steps:
+    steps: &publish-steps
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: demo-*
@@ -277,11 +301,39 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
-          test "$(ls dist | wc -l)" -eq 9 || { echo "expected nine demo builds in dist:"; ls -la dist; exit 1; }
+          kept=()
+          releases="$(gh release list --repo "$REPO" --limit 1000 --json tagName --jq '.[].tagName')"
+          if grep -qxF latest <<< "$releases"; then
+            gh release download latest --repo "$REPO" --dir old
+            for build in old/*; do
+              name="$(basename "$build")"
+              if [ ! -e "dist/$name" ]; then
+                mv "$build" dist/
+                kept+=("$name")
+              fi
+            done
+          fi
+          notes="Demo builds from master at $GITHUB_SHA, replaced on every push to master. Unsigned: macOS and Windows will warn before opening them, and the iOS build runs only in the simulator."
+          if [ "${#kept[@]}" -gt 0 ]; then
+            notes+=" Not built for this commit yet, so these are from an earlier one: ${kept[*]}."
+          fi
           gh release delete latest --repo "$REPO" --cleanup-tag --yes || true
           gh release create latest dist/* --repo "$REPO" --target "$GITHUB_SHA" --latest \
-            --title "Latest build" \
-            --notes "Demo builds from master at $GITHUB_SHA, replaced on every push to master. Unsigned: macOS and Windows will warn before opening them, and the iOS build runs only in the simulator."
+            --title "Latest build" --notes "$notes"
+
+  # why: GitHub can take hours to find a free Mac, so the other builds are published before this.
+  publish-macos:
+    name: publish the latest Apple builds
+    needs: [publish, demo-macos]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-latest
+      cancel-in-progress: false
+    steps: *publish-steps
 
   pages:
     name: deploy the web demo to Pages
