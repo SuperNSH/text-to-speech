@@ -148,7 +148,7 @@ CI runs on every push to `master` and on pull requests:
 - **Format**: `cargo fmt --all -- --check` at the root and `cargo fmt --check` in `examples/rust-app`.
 - **Rust** on Linux, macOS and Windows: Clippy with `-D warnings` over all targets and the test suite for `nsh-text-to-speech`, plus Clippy and the tests in `examples/rust-app`.
 - **Package**: `scripts/publish-crates.sh verify` and `scripts/check-nsh-add.sh`, which installs the packaged `.crate` into a fresh TSX app with `nsh add --path` and checks the `Speech`, `rustBackend` and `memoryBackend` exports.
-- **Cross-check** for iOS, the iOS simulator, Android, wasm and wasip1: Clippy for each target, which compiles each platform's code. `wasm32-wasip1` is the unsupported target, so its not-available path and test compile here.
+- **Cross-check** for iOS, the iOS simulator, Android, wasm and wasip1: Clippy for each target, which compiles each platform's code. `wasm32-wasip1` is the unsupported target, so its not-available path and test compile here. The two iOS targets run in the macOS leg of the Rust job.
 - **TypeScript**: `nsh check`, `nsh build` with no warnings, and `nsh test` in `examples/tsx-app`, plus `nsh check` and `nsh test` in `examples/demo`.
 
 On pushes to `master` only, after those jobs:
