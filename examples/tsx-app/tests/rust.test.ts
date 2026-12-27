@@ -1,6 +1,6 @@
 import { expect, test } from "nsh/test";
 import type { NativeUtteranceEvent } from "nsh-text-to-speech/native";
-import { bufferEarly, takeHeld } from "nsh-text-to-speech/rust";
+import { bufferEarly, takeHeld, toEvent } from "nsh-text-to-speech/rust";
 
 function event(utteranceId: number, kind: string, extra: Partial<NativeUtteranceEvent> = {}): NativeUtteranceEvent {
   return { utteranceId, kind, ...extra };
@@ -33,4 +33,12 @@ test("replayed_events_report_the_utterance_ended", () => {
   expect(ended.held.map((raw) => raw.kind)).toEqual(["start", "finish"]);
   expect(ended.ended).toBe(true);
   expect(fast).toEqual([]);
+});
+
+test("an_error_event_keeps_the_platform_status", () => {
+  const extra = { errorCode: "ERR_TTS_BACKEND", errorMessage: "refused", errorStatus: -8 };
+  expect(toEvent(event(4, "error", extra))).toMatchObject({
+    utteranceId: 4,
+    kind: { type: "error", error: { code: "ERR_TTS_BACKEND", status: -8 } },
+  });
 });

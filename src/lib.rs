@@ -42,6 +42,8 @@ pub struct NativeUtteranceEvent {
     pub error_code: Option<String>,
     #[prop(skip_none)]
     pub error_message: Option<String>,
+    #[prop(skip_none)]
+    pub error_status: Option<f64>,
 }
 
 #[class]
@@ -242,6 +244,7 @@ fn to_native_engine(engine: Engine) -> NativeEngine {
 }
 
 fn to_native_event(event: UtteranceEvent) -> NativeUtteranceEvent {
+    let mut error_status = None;
     let (kind, location, length, error_code, error_message) = match event.kind {
         UtteranceEventKind::Start => ("start", None, None, None, None),
         UtteranceEventKind::Progress { location, length } => (
@@ -253,13 +256,16 @@ fn to_native_event(event: UtteranceEvent) -> NativeUtteranceEvent {
         ),
         UtteranceEventKind::Finish => ("finish", None, None, None, None),
         UtteranceEventKind::Cancel => ("cancel", None, None, None, None),
-        UtteranceEventKind::Error(error) => (
-            "error",
-            None,
-            None,
-            Some(error.code().to_owned()),
-            Some(error.message().to_owned()),
-        ),
+        UtteranceEventKind::Error(error) => {
+            error_status = error.status().map(|status| status as f64);
+            (
+                "error",
+                None,
+                None,
+                Some(error.code().to_owned()),
+                Some(error.message().to_owned()),
+            )
+        }
     };
     NativeUtteranceEvent {
         utterance_id: event.utterance_id,
@@ -268,6 +274,7 @@ fn to_native_event(event: UtteranceEvent) -> NativeUtteranceEvent {
         length,
         error_code,
         error_message,
+        error_status,
     }
 }
 
@@ -395,6 +402,13 @@ mod tests {
         assert_eq!(
             error.error_message.as_deref(),
             Some(ErrorKind::SynthesisFailed.message())
+        );
+        assert_eq!(error.error_status, None);
+
+        let refused = SpeechError::new(ErrorKind::Backend).with_status(-8);
+        assert_eq!(
+            event(UtteranceEventKind::Error(refused)).error_status,
+            Some(-8.0)
         );
     }
 

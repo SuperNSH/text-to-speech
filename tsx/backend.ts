@@ -19,4 +19,8 @@ export interface SpeechBackend {
   setPitch(pitch: number): Promise<void>;
   setVolume(volume: number): Promise<void>;
   setSilence(ms: number): Promise<void>;
+  clearVoice?(): Promise<void>;
+  setEngine?(name: string): Promise<void>;
+  setDucking?(on: boolean): Promise<void>;
+  setIgnoreSilentSwitch?(on: boolean): Promise<void>;
 }

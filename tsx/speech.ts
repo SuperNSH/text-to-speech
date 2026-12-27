@@ -50,6 +50,14 @@ export class Speech {
     return this.settle(() => this.backend.init());
   }
 
+  async isAvailable(): Promise<boolean> {
+    try {
+      return await this.settle(() => this.backend.isAvailable());
+    } catch {
+      return false;
+    }
+  }
+
   async speak(text: string, interrupt = true): Promise<UtteranceId> {
     if (text.trim() === "") throw speechError("ERR_TTS_INVALID_ARGUMENT");
     const limit = await this.settle(() => this.backend.maxSpeechInputLength());
@@ -146,6 +154,27 @@ export class Speech {
     const voice = voices.find((candidate) => candidate.id === voiceId);
     if (voice === undefined || !voice.installed) throw speechError("ERR_TTS_VOICE_NOT_FOUND");
     await this.settle(() => this.backend.setVoice(voiceId));
+  }
+
+  async clearVoice(): Promise<void> {
+    if (this.backend.clearVoice === undefined) throw speechError("ERR_TTS_NOT_AVAILABLE");
+    await this.settle(async () => this.backend.clearVoice?.());
+  }
+
+  async setEngine(name: string): Promise<void> {
+    if (name.trim() === "") throw speechError("ERR_TTS_INVALID_ARGUMENT");
+    const engines = await this.settle(() => this.backend.engines());
+    if (!engines.some((engine) => engine.name === name)) throw speechError("ERR_TTS_ENGINE_MISSING");
+    await this.settle(async () => this.backend.setEngine?.(name));
+  }
+
+  async setDucking(on: boolean): Promise<void> {
+    if (this.backend.setDucking === undefined && on) throw speechError("ERR_TTS_NOT_AVAILABLE");
+    await this.settle(async () => this.backend.setDucking?.(on));
+  }
+
+  async setIgnoreSilentSwitch(on: boolean): Promise<void> {
+    await this.settle(async () => this.backend.setIgnoreSilentSwitch?.(on));
   }
 
   async setSpeechRate(rate: number): Promise<void> {

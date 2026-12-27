@@ -379,3 +379,43 @@ test("engines_and_languages_read_a_failed_list_as_empty", async () => {
   expect(await speech.languages()).toEqual([]);
   expect(await speech.isLanguageAvailable("en-US")).toBe(false);
 });
+
+test("is_available_reads_the_backend_and_a_fault_as_false", async () => {
+  expect(await new Speech({ backend: memoryBackend() }).isAvailable()).toBe(true);
+  expect(await new Speech({ backend: memoryBackend({ available: false }) }).isAvailable()).toBe(false);
+  const wedged: SpeechBackend = { ...memoryBackend(), isAvailable: () => Promise.reject(new Error("wedge")) };
+  expect(await new Speech({ backend: wedged }).isAvailable()).toBe(false);
+});
+
+test("voice_engine_and_audio_settings_reach_the_backend", async () => {
+  const voice = { id: "v", name: "V", language: "en-US", networkRequired: false, installed: true };
+  const backend = memoryBackend({ voices: [voice] });
+  const speech = new Speech({ backend });
+  await speech.setVoice("v");
+  await speech.clearVoice();
+  expect(backend.lastVoice()).toBe(undefined);
+  await speech.setEngine("com.google.android.tts");
+  expect(backend.lastEngine()).toBe("com.google.android.tts");
+  await expect(speech.setEngine("  ")).rejects.toMatchObject({ code: "ERR_TTS_INVALID_ARGUMENT" });
+  await expect(speech.setEngine("missing")).rejects.toMatchObject({ code: "ERR_TTS_ENGINE_MISSING" });
+  await speech.setDucking(true);
+  expect(backend.ducking()).toBe(true);
+  await speech.setIgnoreSilentSwitch(true);
+  expect(backend.ignoresSilentSwitch()).toBe(true);
+});
+
+test("a_backend_without_the_optional_calls_refuses_only_what_it_cannot_do", async () => {
+  const backend: SpeechBackend = {
+    ...memoryBackend(),
+    clearVoice: undefined,
+    setEngine: undefined,
+    setDucking: undefined,
+    setIgnoreSilentSwitch: undefined,
+  };
+  const speech = new Speech({ backend });
+  await expect(speech.clearVoice()).rejects.toMatchObject({ code: "ERR_TTS_NOT_AVAILABLE" });
+  await expect(speech.setDucking(true)).rejects.toMatchObject({ code: "ERR_TTS_NOT_AVAILABLE" });
+  await speech.setDucking(false);
+  await speech.setIgnoreSilentSwitch(true);
+  await speech.setEngine("com.google.android.tts");
+});
