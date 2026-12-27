@@ -293,9 +293,9 @@ impl Worker {
         let engine = self.settings.engine.clone();
         let (sender, initialized) = mpsc::sync_channel(1);
         let built = self.with_env(|env| construct(env, context, engine.as_deref(), sender));
-        let status = built.and_then(|tts| match initialized.recv_timeout(INIT_TIMEOUT) {
-            Ok(status) => Ok((tts, init_result(status))),
-            Err(_) => Ok((tts, Err(backend_error()))),
+        let status = built.map(|tts| match initialized.recv_timeout(INIT_TIMEOUT) {
+            Ok(status) => (tts, init_result(status)),
+            Err(_) => (tts, Err(backend_error())),
         });
         PENDING_INIT
             .lock()
