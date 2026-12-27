@@ -31,6 +31,9 @@ fn run(test: impl AsyncFnOnce(Speech, Log)) {
         .block_on(async {
             let speech = Speech::new().expect("this target has a backend");
             bounded(speech.init()).await.expect("the engine starts");
+            if std::env::var_os("NSH_TTS_QUIET").is_some() {
+                bounded(speech.set_volume(0.0)).await.expect("volume");
+            }
             let log = Log::default();
             let sink = log.clone();
             speech.set_event_handler(move |event| sink.push(event));

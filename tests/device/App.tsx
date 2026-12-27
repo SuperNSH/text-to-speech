@@ -179,6 +179,7 @@ const scenarios: Array<[string, () => Promise<void>]> = [
 ];
 
 async function main(): Promise<void> {
+  await speech.setVolume(0);
   for (const [name, run] of scenarios) {
     try {
       await bounded("stop", speech.stop());
