@@ -1,21 +1,28 @@
 use std::{
     collections::VecDeque,
     future::ready,
-    sync::{LazyLock, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
+    thread,
+    time::{Duration, Instant},
 };
 
 use windows::{
     Foundation::TypedEventHandler,
     Media::{
-        Core::MediaSource,
-        Playback::{MediaPlayer, MediaPlayerAudioCategory, MediaPlayerFailedEventArgs},
+        Core::{MediaCueEventArgs, MediaSource, SpeechCue},
+        Playback::{
+            MediaPlaybackItem, MediaPlaybackTimedMetadataTrackList, MediaPlayer,
+            MediaPlayerAudioCategory, MediaPlayerFailedEventArgs,
+            TimedMetadataTrackPresentationMode,
+        },
         SpeechSynthesis::{SpeechSynthesisStream, SpeechSynthesizer, VoiceInformation},
     },
     Storage::Streams::DataReader,
     Win32::Foundation::REGDB_E_CLASSNOTREG,
-    core::{Error as WinError, HSTRING, Ref},
+    core::{Error as WinError, HSTRING, Interface, Ref},
 };
 
+use super::rate_multiplier;
 use crate::{
     backend::{Backend, BackendFuture, EventSink},
     error::{ErrorKind, SpeechError},
@@ -24,10 +31,19 @@ use crate::{
 
 pub(crate) struct NativeBackend;
 
+const SILENCE_SLICE: Duration = Duration::from_millis(10);
+
+struct Outlet {
+    sink: EventSink,
+    closed: bool,
+}
+
+type Sink = Arc<Mutex<Outlet>>;
+
 struct Held {
     id: UtteranceId,
     text: String,
-    sink: EventSink,
+    sink: Sink,
 }
 
 #[derive(Clone)]
@@ -35,7 +51,9 @@ struct Settings {
     rate: f32,
     pitch: f32,
     volume: f32,
+    language: Option<VoiceInformation>,
     voice: Option<VoiceInformation>,
+    silence_ms: u32,
 }
 
 impl Default for Settings {
@@ -44,7 +62,9 @@ impl Default for Settings {
             rate: 0.5,
             pitch: 1.0,
             volume: 1.0,
+            language: None,
             voice: None,
+            silence_ms: 0,
         }
     }
 }
@@ -104,7 +124,7 @@ fn objects() -> Result<Objects, SpeechError> {
 }
 
 fn winrt_rate(rate: f32) -> f64 {
-    f64::from(rate) + 0.5
+    f64::from(rate_multiplier(rate))
 }
 
 fn win_error(error: WinError) -> SpeechError {
@@ -127,11 +147,83 @@ fn language_matches(voice_language: &str, tag: &str) -> bool {
     voice_language.eq_ignore_ascii_case(tag)
 }
 
-fn fire(sink: &EventSink, id: UtteranceId, kind: UtteranceEventKind) {
-    sink(UtteranceEvent {
+fn outlet(sink: EventSink) -> Sink {
+    Arc::new(Mutex::new(Outlet {
+        sink,
+        closed: false,
+    }))
+}
+
+fn fire(sink: &Sink, id: UtteranceId, kind: UtteranceEventKind) {
+    let mut outlet = sink.lock().unwrap_or_else(PoisonError::into_inner);
+    if outlet.closed {
+        return;
+    }
+    outlet.closed = matches!(
+        kind,
+        UtteranceEventKind::Finish | UtteranceEventKind::Cancel | UtteranceEventKind::Error(_)
+    );
+    (outlet.sink)(UtteranceEvent {
         utterance_id: id,
         kind,
     });
+}
+
+fn word_progress(first: i32, last: i32) -> Option<UtteranceEventKind> {
+    let length = last.checked_sub(first)?.checked_add(1)?;
+    Some(UtteranceEventKind::Progress {
+        location: u64::try_from(first).ok()?,
+        length: u64::try_from(length).ok().filter(|length| *length > 0)?,
+    })
+}
+
+fn register_tracks(
+    tracks: &MediaPlaybackTimedMetadataTrackList,
+    id: UtteranceId,
+    sink: &Sink,
+) -> Result<(), WinError> {
+    for index in 0..tracks.Size()? {
+        let mode = tracks.GetPresentationMode(index)?;
+        if mode == TimedMetadataTrackPresentationMode::ApplicationPresented {
+            continue;
+        }
+        let track = tracks.GetAt(index)?;
+        if track.Id()? != "SpeechWord" {
+            continue;
+        }
+        let sink = Arc::clone(sink);
+        track.CueEntered(&TypedEventHandler::new(
+            move |_, args: Ref<'_, MediaCueEventArgs>| {
+                if let Some(args) = args.as_ref() {
+                    let cue: SpeechCue = args.Cue()?.cast()?;
+                    let first = cue.StartPositionInInput()?.Value()?;
+                    let last = cue.EndPositionInInput()?.Value()?;
+                    if let Some(kind) = word_progress(first, last) {
+                        fire(&sink, id, kind);
+                    }
+                }
+                Ok(())
+            },
+        ))?;
+        tracks.SetPresentationMode(
+            index,
+            TimedMetadataTrackPresentationMode::ApplicationPresented,
+        )?;
+    }
+    Ok(())
+}
+
+fn follow_words(item: &MediaPlaybackItem, id: UtteranceId, sink: Sink) -> Result<(), WinError> {
+    register_tracks(&item.TimedMetadataTracks()?, id, &sink)?;
+    item.TimedMetadataTracksChanged(&TypedEventHandler::new(
+        move |item: Ref<'_, MediaPlaybackItem>, _| {
+            if let Some(item) = item.as_ref() {
+                register_tracks(&item.TimedMetadataTracks()?, id, &sink)?;
+            }
+            Ok(())
+        },
+    ))?;
+    Ok(())
 }
 
 fn installed_voices() -> Result<Vec<VoiceInformation>, SpeechError> {
@@ -181,9 +273,12 @@ fn apply_settings(objects: &Objects, settings: &Settings) -> Result<(), SpeechEr
     options
         .SetAudioVolume(f64::from(settings.volume))
         .map_err(win_error)?;
-    if let Some(voice) = &settings.voice {
-        objects.synth.SetVoice(voice).map_err(win_error)?;
-    }
+    let _ = options.SetIncludeWordBoundaryMetadata(true);
+    let voice = match settings.voice.as_ref().or(settings.language.as_ref()) {
+        Some(voice) => voice.clone(),
+        None => SpeechSynthesizer::DefaultVoice().map_err(win_error)?,
+    };
+    objects.synth.SetVoice(&voice).map_err(win_error)?;
     Ok(())
 }
 
@@ -245,7 +340,7 @@ fn nudge(id: Option<UtteranceId>) -> Result<(), SpeechError> {
     if !needed {
         return Ok(());
     }
-    let (settled, error) = match std::thread::Builder::new().spawn(start_queue_blocking) {
+    let (settled, error) = match thread::Builder::new().spawn(start_queue_blocking) {
         Ok(_detached) => return Ok(()),
         Err(_) => (
             id.and_then(|id| take_held_by_id(&mut inner, id)),
@@ -291,13 +386,13 @@ fn stop_route(starting: bool, playing: bool) -> StopRoute {
 }
 
 fn take_cancelled(inner: &mut Inner) -> Option<Held> {
+    inner.paused = false;
     match stop_route(inner.starting, inner.playing.is_some()) {
         StopRoute::RevokeStarter => {
             inner.revoke_start = true;
-            None
+            inner.pending_start.take()
         }
         StopRoute::TakeHeld => {
-            inner.paused = false;
             if let Ok(objects) = &*OBJECTS {
                 let _ = objects.player.Pause();
             }
@@ -324,6 +419,20 @@ fn take_held_by_id(inner: &mut Inner, id: UtteranceId) -> Option<Held> {
 
 fn admits_to_pending_start(inner: &Inner) -> bool {
     inner.playing.is_none() && !inner.starting && inner.pending_start.is_none()
+}
+
+fn admit(inner: &mut Inner, held: Held, interrupt: bool) -> Option<Held> {
+    if interrupt {
+        let cancelled = take_cancelled(inner);
+        inner.pending_start = Some(held);
+        return cancelled;
+    }
+    if admits_to_pending_start(inner) {
+        inner.pending_start = Some(held);
+    } else {
+        inner.waiting.push_back(held);
+    }
+    None
 }
 
 fn register_events(
@@ -372,7 +481,11 @@ fn attach(
     }
     let id = held.id;
     let attached = register_events(inner, player, id)
-        .and_then(|()| player.SetSource(source))
+        .and_then(|()| MediaPlaybackItem::Create(source))
+        .and_then(|item| {
+            let _ = follow_words(&item, id, Arc::clone(&held.sink));
+            player.SetSource(&item)
+        })
         .and_then(|()| if inner.paused { Ok(()) } else { player.Play() });
     match attached {
         Ok(()) => {
@@ -408,29 +521,60 @@ impl Drop for StartClaim {
     }
 }
 
+fn revoked() -> bool {
+    lock().revoke_start
+}
+
+fn fail(held: &Held, error: SpeechError) {
+    let kind = if revoked() {
+        UtteranceEventKind::Cancel
+    } else {
+        UtteranceEventKind::Error(error)
+    };
+    fire(&held.sink, held.id, kind);
+}
+
+fn wait_silence(ms: u32) -> bool {
+    let until = Instant::now() + Duration::from_millis(ms.into());
+    loop {
+        if revoked() {
+            return false;
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        thread::sleep(left.min(SILENCE_SLICE));
+    }
+}
+
 fn start_queue_blocking() {
     while let Some((held, settings, mut claim)) = claim_front() {
         let objects = match objects() {
             Ok(objects) => objects,
             Err(error) => {
-                fire(&held.sink, held.id, UtteranceEventKind::Error(error));
+                fail(&held, error);
                 continue;
             }
         };
         let stream = match render_blocking(&objects, &settings, &held.text) {
             Ok(stream) => stream,
             Err(error) => {
-                fire(&held.sink, held.id, UtteranceEventKind::Error(error));
+                fail(&held, error);
                 continue;
             }
         };
         let source = match to_source(&stream) {
             Ok(source) => source,
             Err(error) => {
-                fire(&held.sink, held.id, UtteranceEventKind::Error(error));
+                fail(&held, error);
                 continue;
             }
         };
+        if !wait_silence(settings.silence_ms) {
+            fire(&held.sink, held.id, UtteranceEventKind::Cancel);
+            continue;
+        }
         fire(&held.sink, held.id, UtteranceEventKind::Start);
         let outcome = {
             let mut inner = lock();
@@ -521,24 +665,14 @@ impl Backend for NativeBackend {
             objects()?;
             let (id, cancelled) = {
                 let mut inner = lock();
-                let cancelled = if interrupt {
-                    take_cancelled(&mut inner)
-                } else {
-                    None
-                };
                 let id = inner.next_id;
                 inner.next_id += 1;
                 let held = Held {
                     id,
                     text,
-                    sink: on_event,
+                    sink: outlet(on_event),
                 };
-                if admits_to_pending_start(&inner) {
-                    inner.pending_start = Some(held);
-                } else {
-                    inner.waiting.push_back(held);
-                }
-                (id, cancelled)
+                (id, admit(&mut inner, held, interrupt))
             };
             if let Some(held) = cancelled {
                 fire(&held.sink, held.id, UtteranceEventKind::Cancel);
@@ -651,7 +785,9 @@ impl Backend for NativeBackend {
     fn set_language(&self, tag: &str) -> BackendFuture<'_, Result<(), SpeechError>> {
         let answer = match voice_for_language(tag) {
             Ok(Some(voice)) => {
-                lock().settings.voice = Some(voice);
+                let settings = &mut lock().settings;
+                settings.language = Some(voice);
+                settings.voice = None;
                 Ok(())
             }
             Ok(None) => Err(SpeechError::new(ErrorKind::LanguageNotSupported)),
@@ -687,7 +823,13 @@ impl Backend for NativeBackend {
         Box::pin(ready(Ok(())))
     }
 
-    fn set_silence(&self, _ms: u32) -> BackendFuture<'_, Result<(), SpeechError>> {
+    fn set_silence(&self, ms: u32) -> BackendFuture<'_, Result<(), SpeechError>> {
+        lock().settings.silence_ms = ms;
+        Box::pin(ready(Ok(())))
+    }
+
+    fn clear_voice(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
+        lock().settings.voice = None;
         Box::pin(ready(Ok(())))
     }
 }
@@ -701,7 +843,7 @@ mod tests {
     fn rate_maps_to_winrt_speaking_rate() {
         assert_eq!(winrt_rate(0.0), 0.5);
         assert_eq!(winrt_rate(0.5), 1.0);
-        assert_eq!(winrt_rate(1.0), 1.5);
+        assert_eq!(winrt_rate(1.0), 3.0);
     }
 
     #[test]
@@ -742,7 +884,7 @@ mod tests {
         Held {
             id,
             text: format!("text-{id}"),
-            sink: Box::new(|_| ()),
+            sink: outlet(Box::new(|_| ())),
         }
     }
 
@@ -784,6 +926,49 @@ mod tests {
         inner.paused = true;
         let _ = take_stopped(&mut inner);
         assert!(!inner.paused);
+    }
+
+    #[test]
+    fn an_interrupt_during_synthesis_goes_ahead_of_the_queue() {
+        let mut inner = inner_of(&[5]);
+        inner.starting = true;
+        inner.paused = true;
+        assert!(admit(&mut inner, held_of(7), true).is_none());
+        assert!(inner.revoke_start);
+        assert!(!inner.paused);
+        let cancelled = admit(&mut inner, held_of(8), true);
+        assert_eq!(cancelled.map(|held| held.id), Some(7));
+        assert_eq!(inner.pending_start.as_ref().map(|held| held.id), Some(8));
+        assert_eq!(waiting_ids(&inner), vec![5]);
+    }
+
+    #[test]
+    fn a_word_cue_covers_its_last_character() {
+        assert_eq!(
+            word_progress(4, 6),
+            Some(UtteranceEventKind::Progress {
+                location: 4,
+                length: 3
+            })
+        );
+        assert_eq!(word_progress(4, 3), None);
+        assert_eq!(word_progress(-1, 3), None);
+    }
+
+    #[test]
+    fn nothing_is_reported_after_an_utterance_ends() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let heard = Arc::clone(&seen);
+        let sink = outlet(Box::new(move |event| {
+            heard.lock().unwrap().push(event.kind)
+        }));
+        fire(&sink, 1, UtteranceEventKind::Start);
+        fire(&sink, 1, UtteranceEventKind::Cancel);
+        fire(&sink, 1, UtteranceEventKind::Finish);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [UtteranceEventKind::Start, UtteranceEventKind::Cancel]
+        );
     }
 
     #[test]
