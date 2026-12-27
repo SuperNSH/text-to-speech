@@ -1,7 +1,7 @@
 use nsh_base::theme;
 use nsh_core::element::desktop::window;
 use nsh_core::prelude::*;
-use nsh_text_to_speech::{FakeBackend, Speech};
+use nsh_text_to_speech::Speech;
 
 #[native_module("rust-app/native")]
 fn native(registry: &mut Registry) {
@@ -12,7 +12,7 @@ fn native(registry: &mut Registry) {
 pub fn App() -> impl IntoElement {
     window()
         .id("main")
-        .content(|| screen(Speech::with_backend(Box::new(FakeBackend::new()))))
+        .content(|| screen(Speech::new().expect("this target has a speech backend")))
 }
 
 pub fn screen(speech: Speech) -> impl IntoElement {

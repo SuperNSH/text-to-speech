@@ -18,7 +18,7 @@ const MEMORY_LANGUAGES = ["de-DE", "en-US"];
 const MEMORY_TURN_MS = 1200;
 const LOG_CAP = 24;
 
-const usingDevice = signal(false);
+const usingDevice = signal(true);
 const interruptMode = signal(true);
 const draft = signal("Hello from Native Shell");
 const status = signal("idle");
@@ -55,6 +55,7 @@ let speech: Speech;
 let unwire: () => void;
 let finishTimer: number | undefined;
 let held = false;
+let generation = 0;
 
 function memoryTurn(): void {
   if (memory === null) return;
@@ -67,9 +68,19 @@ function memoryTurn(): void {
   memory.finishUtterance();
 }
 
+function deviceSpeech(): Speech | null {
+  try {
+    return new Speech();
+  } catch {
+    usingDevice.set(false);
+    return null;
+  }
+}
+
 function makeSpeech(device: boolean): void {
-  memory = device ? null : memoryBackend({ voices: MEMORY_VOICES, languages: MEMORY_LANGUAGES });
-  speech = new Speech(memory === null ? {} : { backend: memory });
+  const real = device ? deviceSpeech() : null;
+  memory = real === null ? memoryBackend({ voices: MEMORY_VOICES, languages: MEMORY_LANGUAGES }) : null;
+  speech = real ?? new Speech({ backend: memory ?? undefined });
   const listener = (event: UtteranceEvent) => {
     log.update((lines) => [...lines, describe(event)].slice(-LOG_CAP));
     if (event.kind.type === "start" && memory !== null) {
@@ -96,25 +107,33 @@ function makeSpeech(device: boolean): void {
   };
 }
 
+function current<T>(apply: (value: T) => void): (value: T) => void {
+  const mine = generation;
+  return (value) => {
+    if (mine === generation) apply(value);
+  };
+}
+
 function refreshLists(): void {
-  speech.voices().then(voices.set, fail);
-  speech.engines().then(engines.set, fail);
+  speech.voices().then(current(voices.set), current(fail));
+  speech.engines().then(current(engines.set), current(fail));
   speech.languages().then(
-    (list) => {
+    current((list: string[]) => {
       languages.set(list);
       if (!list.includes(language())) language.set(list[0] ?? "");
-    },
-    fail,
+    }),
+    current(fail),
   );
 }
 
 function ready(): void {
+  generation += 1;
   speech.init().then(
-    () => {
+    current(() => {
       status.set("engine ready");
       refreshLists();
-    },
-    fail,
+    }),
+    current(fail),
   );
 }
 
@@ -128,6 +147,9 @@ const toggleBackend = () => {
   old.stop().catch(() => {});
   log.set([]);
   wavBytes.set(null);
+  voices.set([]);
+  engines.set([]);
+  languages.set([]);
   voiceId.set("");
   status.set("idle");
   ready();
@@ -296,7 +318,7 @@ function App() {
           {`language ${language()} · voice ${voiceId() || "none"} · rate ${rate()} · pitch ${pitch()} · volume ${volume()} · silence ${silenceMs()} ms`}
         </Text>
         <Chips
-          of={MEMORY_LANGUAGES}
+          of={languages()}
           id={(value) => `language-${value}`}
           label={(value) => `language ${value}`}
           active={(value) => language() === value}
@@ -369,6 +391,6 @@ function App() {
   );
 }
 
-makeSpeech(false);
+makeSpeech(true);
 ready();
 mount(App);
