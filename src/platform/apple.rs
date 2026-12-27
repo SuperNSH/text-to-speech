@@ -1459,6 +1459,7 @@ mod tests {
             Active {
                 id: 3,
                 sink: Arc::new(Mutex::new(sink)),
+                settled: false,
                 _utterance: PinnedUtterance {
                     _utterance: utterance.clone(),
                 },
@@ -1588,6 +1589,7 @@ mod tests {
             Active {
                 id: 7,
                 sink: Arc::new(Mutex::new(sink)),
+                settled: false,
                 _utterance: PinnedUtterance {
                     _utterance: utterance.clone(),
                 },
