@@ -4,6 +4,8 @@ mod android;
 mod android_codes;
 #[cfg(target_vendor = "apple")]
 mod apple;
+#[cfg(any(target_vendor = "apple", test))]
+mod line;
 #[cfg(any(target_os = "android", target_os = "linux", test))]
 mod queue;
 

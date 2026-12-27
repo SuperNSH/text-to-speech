@@ -1,15 +1,15 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     future::ready,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::NonNull,
     slice,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-        mpsc::{Receiver, Sender, channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use block2::RcBlock;
@@ -31,7 +31,7 @@ use objc2_avf_audio::{
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRange, NSString};
 use tokio::sync::oneshot;
 
-use super::rate_multiplier;
+use super::{line::Line, rate_multiplier};
 
 use crate::{
     backend::{Backend, BackendFuture, EventSink},
@@ -229,7 +229,7 @@ struct Runtime {
     synth: Retained<AVSpeechSynthesizer>,
     _delegate: Retained<Delegate>,
     params: Parameters,
-    queue: VecDeque<Pending>,
+    queue: Line<Pending>,
     next_id: u64,
     registry: Arc<Registry>,
     synthesizing: bool,
@@ -514,8 +514,17 @@ fn run(
     commands: Sender<Command>,
 ) {
     let mut runtime = Runtime::new(events, registry, commands);
-    for command in inbox {
-        runtime.handle(command);
+    loop {
+        let heard = match runtime.queue.due() {
+            Some(due) => inbox.recv_timeout(due.saturating_duration_since(Instant::now())),
+            None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match heard {
+            Ok(command) => runtime.handle(command),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        runtime.elapse(Instant::now());
     }
 }
 
@@ -535,7 +544,7 @@ impl Runtime {
                 synth,
                 _delegate: delegate,
                 params: Parameters::new(),
-                queue: VecDeque::new(),
+                queue: Line::new(),
                 next_id: 1,
                 registry,
                 synthesizing: false,
@@ -561,31 +570,39 @@ impl Runtime {
                 let pending = Pending { id, text, sink };
                 if interrupt {
                     self.halt();
+                    if let Some(held) = self.queue.cut() {
+                        cancel_sink(&held.sink, held.id);
+                    }
                     self.feed(pending);
-                } else if self.busy() || !self.queue.is_empty() {
-                    self.queue.push_back(pending);
                 } else {
-                    self.feed(pending);
+                    let speaking = self.busy();
+                    if let Some(pending) = self.queue.join(pending, speaking) {
+                        self.feed(pending);
+                    }
                 }
                 let _ = reply.send(Ok(id));
             }
             Command::Stop { reply } => {
                 self.halt();
-                for pending in std::mem::take(&mut self.queue) {
+                for pending in self.queue.drain() {
                     cancel_sink(&pending.sink, pending.id);
                 }
                 self.rest();
                 let _ = reply.send(Ok(()));
             }
             Command::Pause { reply } => {
-                let paused = unsafe {
-                    self.synth
-                        .pauseSpeakingAtBoundary(AVSpeechBoundary::Immediate)
-                };
+                // SAFETY: the synthesizer is paused on the thread that owns it.
+                let paused = self.queue.pause()
+                    || unsafe {
+                        self.synth
+                            .pauseSpeakingAtBoundary(AVSpeechBoundary::Immediate)
+                    };
                 let _ = reply.send(pause_answer(paused));
             }
             Command::Resume { reply } => {
-                let resumed = unsafe { self.synth.continueSpeaking() };
+                // SAFETY: the synthesizer is resumed on the thread that owns it.
+                let resumed =
+                    self.queue.resume(Instant::now()) || unsafe { self.synth.continueSpeaking() };
                 let _ = reply.send(pause_answer(resumed));
             }
             Command::IsSpeaking { reply } => {
@@ -669,10 +686,10 @@ impl Runtime {
     }
 
     fn advance(&mut self) {
-        if self.busy() {
+        if self.busy() || self.queue.holds() {
             return;
         }
-        match self.queue.pop_front() {
+        match self.queue.pop() {
             Some(pending) => self.feed(pending),
             None => self.rest(),
         }
@@ -713,6 +730,19 @@ impl Runtime {
     }
 
     fn feed(&mut self, pending: Pending) {
+        let silence = Duration::from_millis(self.params.silence_ms.into());
+        if let Some(pending) = self.queue.lead(pending, silence, Instant::now()) {
+            self.utter(pending);
+        }
+    }
+
+    fn elapse(&mut self, now: Instant) {
+        if let Some(pending) = self.queue.elapsed(now) {
+            self.utter(pending);
+        }
+    }
+
+    fn utter(&mut self, pending: Pending) {
         // SAFETY: the utterance is built and spoken on this thread.
         let utterance = unsafe { build_utterance(&self.params, &pending.text) };
         let address = std::ptr::from_ref(&*utterance) as usize;
@@ -911,10 +941,6 @@ fn av_volume(volume: f32) -> f32 {
     volume.clamp(0.0, 1.0)
 }
 
-fn pre_utterance_delay(ms: u32) -> f64 {
-    f64::from(ms) / 1000.0
-}
-
 fn voice_from_system(id: &str, name: &str, language: &str) -> Voice {
     Voice {
         id: id.to_owned(),
@@ -962,7 +988,6 @@ unsafe fn build_utterance(params: &Parameters, text: &str) -> Retained<AVSpeechU
         utterance.setRate(av_rate(params.rate));
         utterance.setPitchMultiplier(av_pitch(params.pitch));
         utterance.setVolume(av_volume(params.volume));
-        utterance.setPreUtteranceDelay(pre_utterance_delay(params.silence_ms));
         let voice = params
             .voice_id
             .as_deref()
@@ -1258,12 +1283,6 @@ mod tests {
         assert_eq!(av_volume(-1.0), 0.0);
         assert_eq!(av_volume(0.25), 0.25);
         assert_eq!(av_volume(1.5), 1.0);
-    }
-
-    #[test]
-    fn silence_becomes_pre_utterance_delay_seconds() {
-        assert_eq!(pre_utterance_delay(0), 0.0);
-        assert_eq!(pre_utterance_delay(1500), 1.5);
     }
 
     #[test]
@@ -2130,6 +2149,101 @@ mod tests {
         rig.report(running, DelegateEvent::Cancel);
         assert_eq!(rig.seen(), cancelled);
         assert!(lock(&rig.registry).is_empty());
+    }
+
+    const SILENCE: Duration = Duration::from_secs(3);
+
+    impl Rig {
+        fn silent() -> Self {
+            let mut rig = Self::new();
+            rig.runtime.params.silence_ms = 3000;
+            rig
+        }
+
+        fn stop(&mut self) {
+            let (reply, answered) = oneshot::channel();
+            self.runtime.handle(Command::Stop { reply });
+            assert_eq!(answered.blocking_recv().unwrap(), Ok(()));
+        }
+
+        fn pause(&mut self) -> Result<(), SpeechError> {
+            let (reply, answered) = oneshot::channel();
+            self.runtime.handle(Command::Pause { reply });
+            answered.blocking_recv().unwrap()
+        }
+
+        fn resume(&mut self) -> Result<(), SpeechError> {
+            let (reply, answered) = oneshot::channel();
+            self.runtime.handle(Command::Resume { reply });
+            answered.blocking_recv().unwrap()
+        }
+
+        fn outlast_the_silence(&mut self) {
+            self.runtime.elapse(Instant::now() + SILENCE);
+        }
+    }
+
+    #[test]
+    fn a_silence_keeps_the_utterance_from_the_synthesizer_until_it_is_over() {
+        let mut rig = Rig::silent();
+        let first = rig.speak(false);
+        let second = rig.speak(false);
+        rig.runtime.elapse(Instant::now());
+        assert!(rig.registered().is_empty());
+        assert!(rig.is_speaking());
+        rig.runtime.handle(Command::Advance);
+        assert!(rig.registered().is_empty());
+        rig.outlast_the_silence();
+        assert_eq!(rig.registered(), [first]);
+        rig.report(first, DelegateEvent::Finish);
+        assert!(
+            rig.registered().is_empty(),
+            "the next one has a silence too"
+        );
+        rig.outlast_the_silence();
+        assert_eq!(rig.registered(), [second]);
+    }
+
+    #[test]
+    fn a_stop_during_the_silence_cancels_without_ever_speaking() {
+        let mut rig = Rig::silent();
+        let first = rig.speak(false);
+        let second = rig.speak(false);
+        rig.stop();
+        rig.outlast_the_silence();
+        assert!(rig.registered().is_empty());
+        assert!(!rig.is_speaking());
+        assert_eq!(
+            rig.seen(),
+            [
+                (first, UtteranceEventKind::Cancel),
+                (second, UtteranceEventKind::Cancel),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_interrupt_during_the_silence_cancels_the_held_utterance() {
+        let mut rig = Rig::silent();
+        let first = rig.speak(false);
+        let second = rig.speak(true);
+        assert_eq!(rig.seen(), [(first, UtteranceEventKind::Cancel)]);
+        rig.outlast_the_silence();
+        assert_eq!(rig.registered(), [second]);
+    }
+
+    #[test]
+    fn a_pause_during_the_silence_holds_the_utterance_until_resume() {
+        let mut rig = Rig::silent();
+        let id = rig.speak(false);
+        assert_eq!(rig.pause(), Ok(()));
+        rig.outlast_the_silence();
+        assert!(rig.registered().is_empty());
+        assert!(rig.is_speaking());
+        assert!(rig.seen().is_empty());
+        assert_eq!(rig.resume(), Ok(()));
+        rig.outlast_the_silence();
+        assert_eq!(rig.registered(), [id]);
     }
 
     #[test]
