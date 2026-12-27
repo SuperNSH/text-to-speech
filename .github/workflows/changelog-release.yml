@@ -18,7 +18,7 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 180
     outputs:
       tag: ${{ steps.plan.outputs.tag }}
       should_publish: ${{ steps.plan.outputs.should_publish }}
@@ -53,6 +53,25 @@ jobs:
             echo "tagged=$tagged"
             echo "should_publish=$should_publish"
           } | tee -a "$GITHUB_OUTPUT"
+
+      - name: Wait for CI to pass on this commit
+        if: steps.plan.outputs.tagged == 'false'
+        timeout-minutes: 150
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          run=""
+          for _ in $(seq 1 30); do
+            run=$(gh run list --workflow ci.yml --commit "$sha" --event push --limit 1 --json databaseId -q '.[0].databaseId // empty')
+            if [ -n "$run" ]; then break; fi
+            sleep 20
+          done
+          if [ -z "$run" ]; then
+            echo "::error::no CI run for $sha, so nothing is released"
+            exit 1
+          fi
+          gh run watch "$run" --exit-status --interval 60 > /dev/null
 
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         if: steps.plan.outputs.tagged == 'false'
