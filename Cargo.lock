@@ -896,8 +896,6 @@ dependencies = [
  "objc2",
  "objc2-avf-audio",
  "objc2-foundation",
- "ssip",
- "ssip-client-async",
  "thiserror",
  "tokio",
  "wasm-bindgen",
@@ -1334,21 +1332,6 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "ssip"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b81f5ada7d4745722e62f8be4aca56abcf0e0e46e409612ac94a4a3a2b471d39"
-
-[[package]]
-name = "ssip-client-async"
-version = "0.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cfbcb0ed774006ab9f14d4595fc02668cd7f5e662a87ff82264e6506238f47f"
-dependencies = [
- "ssip",
 ]
 
 [[package]]
