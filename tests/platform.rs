@@ -31,15 +31,24 @@ fn run(test: impl AsyncFnOnce(Speech, Log)) {
         .block_on(async {
             let speech = Speech::new().expect("this target has a backend");
             bounded(speech.init()).await.expect("the engine starts");
-            if std::env::var_os("NSH_TTS_QUIET").is_some() {
-                bounded(speech.set_volume(0.0)).await.expect("volume");
-            }
+            reset(&speech).await;
             let log = Log::default();
             let sink = log.clone();
             speech.set_event_handler(move |event| sink.push(event));
             test(speech.clone(), log).await;
             bounded(speech.stop()).await.expect("stop");
         });
+}
+
+async fn reset(speech: &Speech) {
+    bounded(speech.stop()).await.expect("stop");
+    bounded(speech.set_speech_rate(0.5)).await.expect("rate");
+    bounded(speech.set_silence(0)).await.expect("silence");
+    let _ = bounded(speech.clear_voice()).await;
+    let quiet = std::env::var_os("NSH_TTS_QUIET").is_some();
+    bounded(speech.set_volume(if quiet { 0.0 } else { 1.0 }))
+        .await
+        .expect("volume");
 }
 
 #[cfg(windows)]
@@ -73,14 +82,16 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
 struct Log(Arc<Mutex<Vec<(Instant, UtteranceEvent)>>>);
 
 impl Log {
+    fn seen(&self) -> MutexGuard<'_, Vec<(Instant, UtteranceEvent)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn push(&self, event: UtteranceEvent) {
-        self.0.lock().unwrap().push((Instant::now(), event));
+        self.seen().push((Instant::now(), event));
     }
 
     fn kinds(&self, id: UtteranceId) -> Vec<&'static str> {
-        self.0
-            .lock()
-            .unwrap()
+        self.seen()
             .iter()
             .filter(|(_, event)| event.utterance_id == id)
             .map(|(_, event)| name(&event.kind))
@@ -88,9 +99,7 @@ impl Log {
     }
 
     fn ends(&self) -> Vec<(UtteranceId, &'static str)> {
-        self.0
-            .lock()
-            .unwrap()
+        self.seen()
             .iter()
             .filter(|(_, event)| {
                 matches!(
@@ -105,9 +114,7 @@ impl Log {
     }
 
     fn ranges(&self, id: UtteranceId) -> Vec<(u64, u64)> {
-        self.0
-            .lock()
-            .unwrap()
+        self.seen()
             .iter()
             .filter(|(_, event)| event.utterance_id == id)
             .filter_map(|(_, event)| match event.kind {
@@ -120,11 +127,10 @@ impl Log {
     async fn until(&self, what: &str, done: impl Fn(&Log) -> bool) {
         let started = Instant::now();
         while !done(self) {
-            assert!(
-                started.elapsed() < BOUND,
-                "timed out waiting for {what}; saw {:?}",
-                self.0.lock().unwrap()
-            );
+            if started.elapsed() >= BOUND {
+                let seen = self.seen().clone();
+                panic!("timed out waiting for {what}; saw {seen:?}");
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
