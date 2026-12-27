@@ -13,6 +13,7 @@ export interface MemorySpeechConfig {
   synthesizeError?: SpeechErrorCode;
   wav?: Uint8Array;
   maxSpeechInputLength?: number;
+  silent?: boolean;
 }
 
 export interface MemorySpeech extends SpeechBackend {
@@ -103,7 +104,7 @@ export function memoryBackend(config: MemorySpeechConfig = {}): MemorySpeech {
         queue.push(entry);
       } else {
         current = entry;
-        start(entry);
+        if (!config.silent) start(entry);
       }
       return Promise.resolve(entry.id);
     },
@@ -125,6 +126,7 @@ export function memoryBackend(config: MemorySpeechConfig = {}): MemorySpeech {
     },
     isSpeaking: () => Promise.resolve(current !== null),
     synthesize: (_text) => {
+      if (config.silent) return new Promise<Uint8Array>(() => {});
       if (config.synthesizeError !== undefined) return Promise.reject(new SpeechError(config.synthesizeError));
       return Promise.resolve(config.wav !== undefined ? new Uint8Array(config.wav) : wavHeader());
     },

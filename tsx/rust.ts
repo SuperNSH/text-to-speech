@@ -44,7 +44,10 @@ export function rustBackend(): SpeechBackend {
   return new RustBackend();
 }
 
+const DEVICE = {};
+
 class RustBackend implements SpeechBackend {
+  readonly device = DEVICE;
   private readonly native: NativeSpeech;
   private readonly sinks = new Map<UtteranceId, (event: UtteranceEvent) => void>();
   private readonly early: NativeUtteranceEvent[] = [];

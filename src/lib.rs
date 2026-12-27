@@ -4,6 +4,7 @@ mod fake;
 mod options;
 mod platform;
 mod speech;
+mod watch;
 
 use nsh_core::prelude::*;
 use tokio::sync::mpsc;

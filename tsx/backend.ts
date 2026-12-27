@@ -1,6 +1,7 @@
 import type { Engine, UtteranceEvent, UtteranceId, Voice } from "./options";
 
 export interface SpeechBackend {
+  readonly device?: object;
   init(): Promise<void>;
   isAvailable(): Promise<boolean>;
   speak(text: string, interrupt: boolean, onEvent: (event: UtteranceEvent) => void): Promise<UtteranceId | null>;

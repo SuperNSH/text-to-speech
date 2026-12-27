@@ -1,6 +1,7 @@
 use std::{
     future::{Future, ready},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use nsh_text_to_speech::{
@@ -954,5 +955,70 @@ fn an_engine_that_is_not_installed_is_refused() {
         let blank = speech.set_engine(" ").await.unwrap_err();
         assert_eq!(blank.kind(), ErrorKind::InvalidArgument);
         assert_eq!(fake.last_engine(), None);
+    });
+}
+
+const SHORT: Duration = Duration::from_millis(100);
+
+#[test]
+fn an_awaited_speak_that_never_starts_fails() {
+    let (speech, fake) = speech_with_fake();
+    fake.stay_silent();
+    speech.set_time_limits(SHORT, SHORT);
+    run(async {
+        let events = collector(&speech);
+        speech.await_speak_completion(true);
+        let error = speech.speak("nobody says this", false).await.unwrap_err();
+        assert_eq!(error.code(), "ERR_TTS_BACKEND");
+        assert_eq!(fake.stops(), 1);
+        assert_eq!(kinds(&events.lock().unwrap()), ["error"]);
+    });
+}
+
+#[test]
+fn a_synthesize_that_never_answers_fails_and_frees_the_gate() {
+    let (speech, fake) = speech_with_fake();
+    fake.stay_silent();
+    speech.set_time_limits(SHORT, SHORT);
+    run(async {
+        let error = speech.synthesize("nobody renders this").await.unwrap_err();
+        assert_eq!(error.code(), "ERR_TTS_BACKEND");
+        fake.release_synthesize();
+        assert!(speech.synthesize("again").await.is_ok());
+    });
+}
+
+#[test]
+fn a_started_utterance_and_the_one_queued_behind_it_outlast_the_start_limit() {
+    let (speech, fake) = speech_with_fake();
+    speech.set_time_limits(SHORT, SHORT);
+    run(async {
+        speech.speak("long", false).await.unwrap();
+        speech.await_speak_completion(true);
+        let queued = {
+            let speech = speech.clone();
+            tokio::task::spawn_local(async move { speech.speak("behind it", false).await })
+        };
+        settle(|| fake.queued() == 1).await;
+        tokio::time::sleep(SHORT * 4).await;
+        assert!(fake.finish_utterance());
+        tokio::time::sleep(SHORT * 4).await;
+        assert!(fake.finish_utterance());
+        assert!(queued.await.unwrap().is_ok());
+        assert_eq!(fake.stops(), 0);
+    });
+}
+
+#[test]
+fn silence_before_the_utterance_extends_the_start_limit() {
+    let (speech, fake) = speech_with_fake();
+    fake.stay_silent();
+    speech.set_time_limits(SHORT, SHORT);
+    run(async {
+        speech.set_silence(400).await.unwrap();
+        speech.await_speak_completion(true);
+        let asked = Instant::now();
+        assert!(speech.speak("after a pause", false).await.is_err());
+        assert!(asked.elapsed() >= Duration::from_millis(500));
     });
 }

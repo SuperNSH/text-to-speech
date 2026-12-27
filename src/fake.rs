@@ -53,6 +53,7 @@ struct FakeState {
     last_engine: Option<String>,
     ducking: bool,
     ignores_silent_switch: bool,
+    silent: bool,
 }
 
 impl Default for FakeBackend {
@@ -114,6 +115,7 @@ impl FakeBackend {
                 last_engine: None,
                 ducking: false,
                 ignores_silent_switch: false,
+                silent: false,
             })),
         }
     }
@@ -164,6 +166,11 @@ impl FakeBackend {
 
     pub fn hold_synthesize(&self) {
         self.lock().synth_hold = Some(Arc::new(Notify::new()));
+    }
+
+    pub fn stay_silent(&self) {
+        self.lock().silent = true;
+        self.hold_synthesize();
     }
 
     pub fn release_synthesize(&self) {
@@ -348,6 +355,9 @@ impl Backend for FakeBackend {
             let pending = Pending { id, sink: on_event };
             if state.pending.is_some() {
                 state.queue.push_back(pending);
+                queued = Some(id);
+            } else if state.silent {
+                state.pending = Some(pending);
                 queued = Some(id);
             } else {
                 started = Some(pending);

@@ -419,3 +419,48 @@ test("a_backend_without_the_optional_calls_refuses_only_what_it_cannot_do", asyn
   await speech.setIgnoreSilentSwitch(true);
   await speech.setEngine("com.google.android.tts");
 });
+
+function later(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+test("an_awaited_speak_that_never_starts_fails", async () => {
+  const backend = memoryBackend({ silent: true });
+  const speech = new Speech({ backend, startLimitMs: 100 });
+  const errors: unknown[] = [];
+  speech.addEventListener("tts-error", (event) => errors.push(event));
+  speech.awaitSpeakCompletion(true);
+  await expect(speech.speak("nobody says this")).rejects.toMatchObject({ code: "ERR_TTS_BACKEND" });
+  expect(backend.stops()).toBe(1);
+  expect(errors.length).toBe(1);
+});
+
+test("a_synthesize_that_never_answers_fails_and_frees_the_gate", async () => {
+  const backend = memoryBackend({ silent: true });
+  const speech = new Speech({ backend, synthesisLimitMs: 100 });
+  await expect(speech.synthesize("nobody renders this")).rejects.toMatchObject({ code: "ERR_TTS_BACKEND" });
+  await expect(speech.synthesize("again")).rejects.toMatchObject({ code: "ERR_TTS_BACKEND" });
+});
+
+test("a_started_utterance_and_the_one_queued_behind_it_outlast_the_start_limit", async () => {
+  const backend = memoryBackend();
+  const speech = new Speech({ backend, startLimitMs: 100 });
+  await speech.speak("long", false);
+  speech.awaitSpeakCompletion(true);
+  const queued = speech.speak("behind it", false);
+  await later(400);
+  expect(backend.finishUtterance()).toBe(true);
+  await later(400);
+  expect(backend.finishUtterance()).toBe(true);
+  await queued;
+  expect(backend.stops()).toBe(0);
+});
+
+test("silence_before_the_utterance_extends_the_start_limit", async () => {
+  const speech = new Speech({ backend: memoryBackend({ silent: true }), startLimitMs: 100 });
+  await speech.setSilence(400);
+  speech.awaitSpeakCompletion(true);
+  const asked = Date.now();
+  await expect(speech.speak("after a pause")).rejects.toMatchObject({ code: "ERR_TTS_BACKEND" });
+  expect(Date.now() - asked >= 450).toBe(true);
+});
