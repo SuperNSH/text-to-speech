@@ -50,6 +50,9 @@ struct FakeState {
     last_pitch: Option<f32>,
     last_volume: Option<f32>,
     last_silence: Option<u32>,
+    last_engine: Option<String>,
+    ducking: bool,
+    ignores_silent_switch: bool,
 }
 
 impl Default for FakeBackend {
@@ -108,6 +111,9 @@ impl FakeBackend {
                 last_pitch: None,
                 last_volume: None,
                 last_silence: None,
+                last_engine: None,
+                ducking: false,
+                ignores_silent_switch: false,
             })),
         }
     }
@@ -225,6 +231,18 @@ impl FakeBackend {
 
     pub fn last_silence(&self) -> Option<u32> {
         self.lock().last_silence
+    }
+
+    pub fn last_engine(&self) -> Option<String> {
+        self.lock().last_engine.clone()
+    }
+
+    pub fn ducking(&self) -> bool {
+        self.lock().ducking
+    }
+
+    pub fn ignores_silent_switch(&self) -> bool {
+        self.lock().ignores_silent_switch
     }
 
     pub fn progress_utterance(&self, location: u64, length: u64) -> bool {
@@ -453,6 +471,26 @@ impl Backend for FakeBackend {
 
     fn set_silence(&self, ms: u32) -> BackendFuture<'_, Result<(), SpeechError>> {
         self.lock().last_silence = Some(ms);
+        Box::pin(ready(Ok(())))
+    }
+
+    fn clear_voice(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
+        self.lock().last_voice = None;
+        Box::pin(ready(Ok(())))
+    }
+
+    fn set_engine(&self, name: &str) -> BackendFuture<'_, Result<(), SpeechError>> {
+        self.lock().last_engine = Some(name.to_owned());
+        Box::pin(ready(Ok(())))
+    }
+
+    fn set_ducking(&self, on: bool) -> BackendFuture<'_, Result<(), SpeechError>> {
+        self.lock().ducking = on;
+        Box::pin(ready(Ok(())))
+    }
+
+    fn set_ignore_silent_switch(&self, on: bool) -> BackendFuture<'_, Result<(), SpeechError>> {
+        self.lock().ignores_silent_switch = on;
         Box::pin(ready(Ok(())))
     }
 }

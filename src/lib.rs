@@ -111,6 +111,31 @@ impl NativeSpeech {
         speech.set_voice(&voice).await.map_err(into_js)
     }
 
+    pub async fn is_available(this: Instance<Self>) -> Result<bool, JsError> {
+        let speech = this.with(|native| native.speech.clone());
+        Ok(speech.is_available().await)
+    }
+
+    pub async fn clear_voice(this: Instance<Self>) -> Result<(), JsError> {
+        let speech = this.with(|native| native.speech.clone());
+        speech.clear_voice().await.map_err(into_js)
+    }
+
+    pub async fn set_engine(this: Instance<Self>, engine: String) -> Result<(), JsError> {
+        let speech = this.with(|native| native.speech.clone());
+        speech.set_engine(&engine).await.map_err(into_js)
+    }
+
+    pub async fn set_ducking(this: Instance<Self>, on: bool) -> Result<(), JsError> {
+        let speech = this.with(|native| native.speech.clone());
+        speech.set_ducking(on).await.map_err(into_js)
+    }
+
+    pub async fn set_ignore_silent_switch(this: Instance<Self>, on: bool) -> Result<(), JsError> {
+        let speech = this.with(|native| native.speech.clone());
+        speech.set_ignore_silent_switch(on).await.map_err(into_js)
+    }
+
     pub async fn set_speech_rate(this: Instance<Self>, rate: f32) -> Result<(), JsError> {
         let speech = this.with(|native| native.speech.clone());
         speech.set_speech_rate(rate).await.map_err(into_js)
@@ -191,7 +216,11 @@ async fn deliver(
 }
 
 fn into_js(error: SpeechError) -> JsError {
-    JsError::Error(error.message().to_owned()).with_code(error.code())
+    let thrown = JsError::Error(error.message().to_owned()).with_code(error.code());
+    match error.status() {
+        Some(status) => thrown.with("status", status),
+        None => thrown,
+    }
 }
 
 fn to_native_voice(voice: Voice) -> NativeVoice {
@@ -287,6 +316,18 @@ mod tests {
         let error = into_js(SpeechError::new(ErrorKind::Busy).with_status(7));
         assert_eq!(error.code(), Some("ERR_TTS_BUSY"));
         assert_eq!(error.message(), ErrorKind::Busy.message());
+    }
+
+    #[test]
+    fn the_js_error_carries_the_engine_status() {
+        let error = into_js(SpeechError::new(ErrorKind::Backend).with_status(-8));
+        let JsError::Fields(fields) = error else {
+            panic!("an error with properties");
+        };
+        assert_eq!(
+            fields.field("status").and_then(|status| status.as_i64()),
+            Some(-8)
+        );
     }
 
     #[test]

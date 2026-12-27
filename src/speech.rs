@@ -98,6 +98,10 @@ impl Speech {
         self.shared.backend.init().await
     }
 
+    pub async fn is_available(&self) -> bool {
+        self.shared.backend.is_available().await.unwrap_or(false)
+    }
+
     pub async fn speak(&self, text: &str, interrupt: bool) -> Result<UtteranceId, SpeechError> {
         if text.trim().is_empty() {
             return Err(SpeechError::new(ErrorKind::InvalidArgument));
@@ -109,7 +113,7 @@ impl Speech {
             .await
             .ok()
             .flatten()
-            && text.chars().count() > max
+            && text.encode_utf16().count() > max
         {
             return Err(SpeechError::new(ErrorKind::InvalidArgument));
         }
@@ -198,6 +202,35 @@ impl Speech {
             return Err(SpeechError::new(ErrorKind::VoiceNotFound));
         }
         self.shared.backend.set_voice(id).await
+    }
+
+    pub async fn clear_voice(&self) -> Result<(), SpeechError> {
+        self.shared.backend.clear_voice().await
+    }
+
+    pub async fn set_engine(&self, name: &str) -> Result<(), SpeechError> {
+        if name.trim().is_empty() {
+            return Err(SpeechError::new(ErrorKind::InvalidArgument));
+        }
+        let installed = self
+            .shared
+            .backend
+            .engines()
+            .await?
+            .into_iter()
+            .any(|engine| engine.name == name);
+        if !installed {
+            return Err(SpeechError::new(ErrorKind::EngineMissing));
+        }
+        self.shared.backend.set_engine(name).await
+    }
+
+    pub async fn set_ducking(&self, on: bool) -> Result<(), SpeechError> {
+        self.shared.backend.set_ducking(on).await
+    }
+
+    pub async fn set_ignore_silent_switch(&self, on: bool) -> Result<(), SpeechError> {
+        self.shared.backend.set_ignore_silent_switch(on).await
     }
 
     pub async fn set_speech_rate(&self, rate: f32) -> Result<(), SpeechError> {

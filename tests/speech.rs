@@ -928,3 +928,31 @@ fn a_second_terminal_event_settles_nothing_but_still_reaches_the_handler() {
         assert!(events.iter().all(|event| event.utterance_id == 9));
     });
 }
+
+#[test]
+fn the_voice_engine_and_audio_settings_reach_the_backend() {
+    let (speech, fake) = speech_with_fake();
+    run(async {
+        speech.set_voice("fake-voice").await.unwrap();
+        speech.clear_voice().await.unwrap();
+        assert_eq!(fake.last_voice(), None);
+        speech.set_engine("com.fake.tts").await.unwrap();
+        assert_eq!(fake.last_engine().as_deref(), Some("com.fake.tts"));
+        speech.set_ducking(true).await.unwrap();
+        speech.set_ignore_silent_switch(true).await.unwrap();
+        assert!(fake.ducking() && fake.ignores_silent_switch());
+        assert!(speech.is_available().await);
+    });
+}
+
+#[test]
+fn an_engine_that_is_not_installed_is_refused() {
+    let (speech, fake) = speech_with_fake();
+    run(async {
+        let missing = speech.set_engine("com.example.none").await.unwrap_err();
+        assert_eq!(missing.kind(), ErrorKind::EngineMissing);
+        let blank = speech.set_engine(" ").await.unwrap_err();
+        assert_eq!(blank.kind(), ErrorKind::InvalidArgument);
+        assert_eq!(fake.last_engine(), None);
+    });
+}

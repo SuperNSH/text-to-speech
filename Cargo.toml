@@ -10,6 +10,9 @@ readme = "README.md"
 keywords = ["nshm", "nsh", "text-to-speech", "speech", "tts"]
 include = ["/Cargo.toml", "/LICENSE", "/README.md", "/nsh.json", "/src/**", "/tsx/**"]
 
+[package.metadata.nsh.android]
+queries = ['<intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>']
+
 [workspace]
 exclude = ["examples"]
 resolver = "3"
