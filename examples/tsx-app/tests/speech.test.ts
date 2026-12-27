@@ -456,6 +456,28 @@ test("a_started_utterance_and_the_one_queued_behind_it_outlast_the_start_limit",
   expect(backend.stops()).toBe(0);
 });
 
+test("speech_on_another_device_does_not_hold_back_the_start_limit", async () => {
+  const other = new Speech({ backend: memoryBackend() });
+  const speech = new Speech({ backend: memoryBackend({ silent: true }), startLimitMs: 100 });
+  await other.speak("still talking");
+  speech.awaitSpeakCompletion(true);
+  await expect(speech.speak("nobody says this")).rejects.toMatchObject({ code: "ERR_TTS_BACKEND" });
+});
+
+test("a_speak_behind_another_speech_on_the_same_device_outlasts_the_start_limit", async () => {
+  const backend = memoryBackend();
+  const first = new Speech({ backend });
+  const second = new Speech({ backend, startLimitMs: 100 });
+  await first.speak("long", false);
+  second.awaitSpeakCompletion(true);
+  const queued = second.speak("behind it", false);
+  await later(400);
+  expect(backend.finishUtterance()).toBe(true);
+  expect(backend.finishUtterance()).toBe(true);
+  await queued;
+  expect(backend.stops()).toBe(0);
+});
+
 test("silence_before_the_utterance_extends_the_start_limit", async () => {
   const speech = new Speech({ backend: memoryBackend({ silent: true }), startLimitMs: 100 });
   await speech.setSilence(400);

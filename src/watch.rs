@@ -1,7 +1,10 @@
 use std::{
     future::{Future, poll_fn},
     pin::Pin,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     task::Poll,
     time::Duration,
 };
@@ -16,15 +19,45 @@ use crate::{
 pub(crate) const START_LIMIT: Duration = Duration::from_secs(15);
 pub(crate) const SYNTHESIS_LIMIT: Duration = Duration::from_secs(150);
 
-static HEARD: AtomicU64 = AtomicU64::new(0);
-static SPEAKING: AtomicUsize = AtomicUsize::new(0);
-
 #[derive(Default)]
-pub(crate) struct Audible(bool);
+struct Activity {
+    heard: AtomicU64,
+    speaking: AtomicUsize,
+}
+
+#[derive(Clone, Default)]
+pub struct Device(Arc<Activity>);
+
+impl Device {
+    pub(crate) fn platform() -> Self {
+        static PLATFORM: OnceLock<Device> = OnceLock::new();
+        PLATFORM.get_or_init(Self::default).clone()
+    }
+
+    pub(crate) fn audible(&self) -> Audible {
+        Audible {
+            device: self.clone(),
+            on: false,
+        }
+    }
+
+    pub(crate) fn heard(&self) -> u64 {
+        self.0.heard.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn anyone_speaking(&self) -> bool {
+        self.0.speaking.load(Ordering::SeqCst) > 0
+    }
+}
+
+pub(crate) struct Audible {
+    device: Device,
+    on: bool,
+}
 
 impl Audible {
     pub(crate) fn hear(&mut self, kind: &UtteranceEventKind) {
-        HEARD.fetch_add(1, Ordering::SeqCst);
+        self.device.0.heard.fetch_add(1, Ordering::SeqCst);
         match kind {
             UtteranceEventKind::Start => self.set(true),
             UtteranceEventKind::Progress { .. } => {}
@@ -35,14 +68,14 @@ impl Audible {
     }
 
     fn set(&mut self, on: bool) {
-        if self.0 == on {
+        if self.on == on {
             return;
         }
-        self.0 = on;
+        self.on = on;
         if on {
-            SPEAKING.fetch_add(1, Ordering::SeqCst);
+            self.device.0.speaking.fetch_add(1, Ordering::SeqCst);
         } else {
-            SPEAKING.fetch_sub(1, Ordering::SeqCst);
+            self.device.0.speaking.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -51,14 +84,6 @@ impl Drop for Audible {
     fn drop(&mut self) {
         self.set(false);
     }
-}
-
-pub(crate) fn heard() -> u64 {
-    HEARD.load(Ordering::SeqCst)
-}
-
-pub(crate) fn anyone_speaking() -> bool {
-    SPEAKING.load(Ordering::SeqCst) > 0
 }
 
 pub(crate) struct Alarm {

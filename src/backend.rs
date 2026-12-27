@@ -6,6 +6,7 @@ use std::{
 use crate::{
     error::{ErrorKind, SpeechError},
     options::{Engine, UtteranceEvent, Voice},
+    watch::Device,
 };
 
 pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
@@ -13,6 +14,10 @@ pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 pub type EventSink = Box<dyn Fn(UtteranceEvent) + Send>;
 
 pub trait Backend: Send + Sync {
+    fn device(&self) -> Device {
+        Device::default()
+    }
+
     fn init(&self) -> BackendFuture<'_, Result<(), SpeechError>>;
 
     fn is_available(&self) -> BackendFuture<'_, Result<bool, SpeechError>>;

@@ -1,6 +1,10 @@
 use std::{
     future::{Future, ready},
-    sync::{Arc, Mutex},
+    io::Write as _,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, RecvTimeoutError},
+    },
     time::{Duration, Instant},
 };
 
@@ -9,7 +13,25 @@ use nsh_text_to_speech::{
     UtteranceEvent, UtteranceEventKind, Voice,
 };
 
+const TEST_LIMIT: Duration = Duration::from_secs(60);
+
+fn time_limit() -> mpsc::Sender<()> {
+    let (done, watching) = mpsc::channel::<()>();
+    let test = std::thread::current().name().unwrap_or("a test").to_owned();
+    std::thread::spawn(move || {
+        if watching.recv_timeout(TEST_LIMIT) == Err(RecvTimeoutError::Timeout) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{test} did not finish within {TEST_LIMIT:?}"
+            );
+            std::process::exit(101);
+        }
+    });
+    done
+}
+
 fn run<F: Future>(future: F) -> F::Output {
+    let _watchdog = time_limit();
     tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -1003,6 +1025,39 @@ fn a_started_utterance_and_the_one_queued_behind_it_outlast_the_start_limit() {
         tokio::time::sleep(SHORT * 4).await;
         assert!(fake.finish_utterance());
         tokio::time::sleep(SHORT * 4).await;
+        assert!(fake.finish_utterance());
+        assert!(queued.await.unwrap().is_ok());
+        assert_eq!(fake.stops(), 0);
+    });
+}
+
+#[test]
+fn speech_on_another_device_does_not_hold_back_the_start_limit() {
+    let (other, _talking) = speech_with_fake();
+    let (speech, fake) = speech_with_fake();
+    fake.stay_silent();
+    speech.set_time_limits(SHORT, SHORT);
+    run(async {
+        other.speak("still talking", false).await.unwrap();
+        speech.await_speak_completion(true);
+        let error = speech.speak("nobody says this", false).await.unwrap_err();
+        assert_eq!(error.code(), "ERR_TTS_BACKEND");
+    });
+}
+
+#[test]
+fn a_speak_behind_another_speech_on_the_same_device_outlasts_the_start_limit() {
+    let (first, fake) = speech_with_fake();
+    let second = Speech::with_backend(Box::new(fake.clone()));
+    second.set_time_limits(SHORT, SHORT);
+    run(async {
+        first.speak("long", false).await.unwrap();
+        second.await_speak_completion(true);
+        let queued =
+            tokio::task::spawn_local(async move { second.speak("behind it", false).await });
+        settle(|| fake.queued() == 1).await;
+        tokio::time::sleep(SHORT * 4).await;
+        assert!(fake.finish_utterance());
         assert!(fake.finish_utterance());
         assert!(queued.await.unwrap().is_ok());
         assert_eq!(fake.stops(), 0);

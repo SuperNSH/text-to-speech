@@ -14,6 +14,7 @@ pub use error::{ErrorKind, SpeechError};
 pub use fake::FakeBackend;
 pub use options::{Engine, UtteranceEvent, UtteranceEventKind, UtteranceId, Voice};
 pub use speech::Speech;
+pub use watch::Device;
 
 #[derive(JsObject, Clone, Debug)]
 pub struct NativeVoice {
@@ -290,7 +291,22 @@ mod tests {
 
     use super::*;
 
+    fn time_limit() -> std::sync::mpsc::Sender<()> {
+        let (done, watching) = std::sync::mpsc::channel::<()>();
+        let test = std::thread::current().name().unwrap_or("a test").to_owned();
+        std::thread::spawn(move || {
+            let waited = watching.recv_timeout(std::time::Duration::from_secs(60));
+            if waited == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "{test} did not finish within 60 s");
+                std::process::exit(101);
+            }
+        });
+        done
+    }
+
     fn run<F: Future>(future: F) -> F::Output {
+        let _watchdog = time_limit();
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()

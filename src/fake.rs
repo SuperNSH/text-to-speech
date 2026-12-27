@@ -10,11 +10,13 @@ use crate::{
     backend::{Backend, BackendFuture, EventSink},
     error::{ErrorKind, SpeechError},
     options::{Engine, UtteranceEvent, UtteranceEventKind, UtteranceId, Voice},
+    watch::Device,
 };
 
 #[derive(Clone)]
 pub struct FakeBackend {
     state: Arc<Mutex<FakeState>>,
+    device: Device,
 }
 
 struct Pending {
@@ -65,6 +67,7 @@ impl Default for FakeBackend {
 impl FakeBackend {
     pub fn new() -> Self {
         Self {
+            device: Device::default(),
             state: Arc::new(Mutex::new(FakeState {
                 init: Ok(()),
                 available: Ok(true),
@@ -322,6 +325,10 @@ fn fire(sink: &EventSink, id: UtteranceId, kind: UtteranceEventKind) {
 }
 
 impl Backend for FakeBackend {
+    fn device(&self) -> Device {
+        self.device.clone()
+    }
+
     fn init(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
         Box::pin(ready(self.lock().init.clone()))
     }

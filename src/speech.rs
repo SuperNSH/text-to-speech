@@ -9,7 +9,7 @@ use crate::{
     backend::{Backend, EventSink},
     error::{ErrorKind, SpeechError},
     options::{Engine, UtteranceEvent, UtteranceEventKind, UtteranceId, Voice},
-    watch::{self, Alarm, Audible},
+    watch::{self, Alarm, Audible, Device},
 };
 
 type EventHandler = Arc<dyn Fn(UtteranceEvent) + Send + Sync>;
@@ -26,6 +26,7 @@ struct SpeechState {
 
 struct Shared {
     backend: Arc<dyn Backend>,
+    device: Device,
     state: Mutex<SpeechState>,
     handler: Mutex<Option<EventHandler>>,
 }
@@ -83,17 +84,19 @@ pub struct Speech {
 impl Speech {
     pub fn new() -> Result<Self, SpeechError> {
         let backend = crate::platform::platform_backend()?;
-        Ok(Self::from_arc(Arc::from(backend)))
+        Ok(Self::from_arc(Arc::from(backend), Device::platform()))
     }
 
     pub fn with_backend(backend: Box<dyn Backend>) -> Self {
-        Self::from_arc(Arc::from(backend))
+        let device = backend.device();
+        Self::from_arc(Arc::from(backend), device)
     }
 
-    fn from_arc(backend: Arc<dyn Backend>) -> Self {
+    fn from_arc(backend: Arc<dyn Backend>, device: Device) -> Self {
         Self {
             shared: Arc::new(Shared {
                 backend,
+                device,
                 state: Mutex::new(SpeechState {
                     await_completion: false,
                     paused: false,
@@ -137,7 +140,7 @@ impl Speech {
     ) -> Result<(), SpeechError> {
         let lost = || SpeechError::new(ErrorKind::Backend);
         let limit = loop {
-            let heard = watch::heard();
+            let heard = self.shared.device.heard();
             let limit = {
                 let state = self.lock_state();
                 state.start_limit + state.silence
@@ -146,7 +149,8 @@ impl Speech {
                 return answer.unwrap_or_else(|_| Err(lost()));
             }
             let paused = self.lock_state().paused;
-            if !paused && !watch::anyone_speaking() && watch::heard() == heard {
+            let device = &self.shared.device;
+            if !paused && !device.anyone_speaking() && device.heard() == heard {
                 break limit;
             }
         };
@@ -189,7 +193,7 @@ impl Speech {
             shared: Arc::clone(&self.shared),
             report: Mutex::new(Report {
                 sender: Some(sender),
-                audible: Audible::default(),
+                audible: self.shared.device.audible(),
                 given_up: false,
             }),
         });
