@@ -320,6 +320,7 @@ enum Chunk {
 const COMMON_FORMAT_FLOAT32: isize = 1;
 const COMMON_FORMAT_INT16: isize = 3;
 
+const SYNTHESIS_START_TIMEOUT: Duration = Duration::from_secs(10);
 const SYNTHESIS_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl NativeBackend {
@@ -1107,10 +1108,12 @@ fn failed_synthesis() -> SpeechError {
 
 fn assemble(chunks: &Receiver<Chunk>) -> Result<Vec<u8>, SpeechError> {
     let mut pcm = Pcm::default();
+    let mut wait = SYNTHESIS_START_TIMEOUT;
     loop {
         let chunk = chunks
-            .recv_timeout(SYNTHESIS_CHUNK_TIMEOUT)
+            .recv_timeout(wait)
             .map_err(|_| SpeechError::new(ErrorKind::Backend))?;
+        wait = SYNTHESIS_CHUNK_TIMEOUT;
         match chunk {
             Chunk::Done => return pcm.wav(),
             Chunk::Unsupported => return Err(failed_synthesis()),
