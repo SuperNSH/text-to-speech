@@ -33,6 +33,8 @@ pub(crate) struct NativeBackend;
 
 const SILENCE_SLICE: Duration = Duration::from_millis(10);
 
+const MF_E_CANNOT_CREATE_SINK: i32 = 0xC00D_36FA_u32 as i32;
+
 struct Outlet {
     sink: EventSink,
     closed: bool,
@@ -127,8 +129,17 @@ fn winrt_rate(rate: f32) -> f64 {
     f64::from(rate_multiplier(rate))
 }
 
+fn platform_error(status: i64) -> SpeechError {
+    let kind = if status == i64::from(MF_E_CANNOT_CREATE_SINK) {
+        ErrorKind::NotAvailable
+    } else {
+        ErrorKind::Backend
+    };
+    SpeechError::new(kind).with_status(status)
+}
+
 fn win_error(error: WinError) -> SpeechError {
-    SpeechError::new(ErrorKind::Backend).with_status(i64::from(error.code().0))
+    platform_error(i64::from(error.code().0))
 }
 
 fn engine_error(error: WinError) -> SpeechError {
@@ -606,11 +617,7 @@ fn handle_ended(id: UtteranceId) -> Result<(), WinError> {
 }
 
 fn playback_error(status: Option<i64>) -> SpeechError {
-    let error = SpeechError::new(ErrorKind::Backend);
-    match status {
-        Some(status) => error.with_status(status),
-        None => error,
-    }
+    status.map_or_else(|| SpeechError::new(ErrorKind::Backend), platform_error)
 }
 
 fn handle_failed(
@@ -878,6 +885,17 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::Backend);
         assert_eq!(error.status(), Some(i64::from(0x8007_000E_u32 as i32)));
         assert_eq!(playback_error(None).status(), None);
+    }
+
+    #[test]
+    fn a_missing_audio_output_reports_not_available() {
+        let status = i64::from(MF_E_CANNOT_CREATE_SINK);
+        let played = playback_error(Some(status));
+        let attached = win_error(WinError::from_hresult(HRESULT(MF_E_CANNOT_CREATE_SINK)));
+        for error in [played, attached] {
+            assert_eq!(error.kind(), ErrorKind::NotAvailable);
+            assert_eq!(error.status(), Some(status));
+        }
     }
 
     fn held_of(id: UtteranceId) -> Held {
