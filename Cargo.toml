@@ -21,6 +21,10 @@ resolver = "3"
 name = "nsh_text_to_speech"
 path = "src/lib.rs"
 
+[[test]]
+name = "platform"
+harness = false
+
 [dependencies]
 nsh-core = "0.11.1"
 thiserror = "2"

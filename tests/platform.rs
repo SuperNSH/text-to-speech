@@ -1,6 +1,7 @@
 use std::{
     future::Future,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -9,6 +10,154 @@ use nsh_text_to_speech::{Speech, SpeechError, UtteranceEvent, UtteranceEventKind
 const SENTENCE: &str = "one two three four five six seven eight nine ten";
 const BOUND: Duration = Duration::from_secs(60);
 const HAS_SYNTHESIS: bool = cfg!(not(target_os = "linux"));
+const SUITE_BOUND: Duration = Duration::from_secs(150);
+
+#[cfg(target_vendor = "apple")]
+mod main_run_loop {
+    use std::{ffi::c_void, thread, time::Duration};
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFRunLoopDefaultMode: *const c_void;
+        fn CFRunLoopRunInMode(
+            mode: *const c_void,
+            seconds: f64,
+            return_after_source_handled: u8,
+        ) -> i32;
+    }
+
+    const FINISHED: i32 = 1;
+
+    pub fn run_for_a_moment() {
+        // SAFETY: the mode is a CoreFoundation constant and the call runs this thread's own loop.
+        let ended = unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0) };
+        if ended == FINISHED {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let exact = arguments.iter().any(|argument| argument == "--exact");
+    let filters: Vec<&String> = arguments
+        .iter()
+        .filter(|argument| !argument.starts_with('-'))
+        .collect();
+    let tests: &[(&str, fn())] = &[
+        (
+            "an_awaited_speak_reports_start_progress_and_finish",
+            an_awaited_speak_reports_start_progress_and_finish,
+        ),
+        #[cfg(windows)]
+        (
+            "speaking_without_an_audio_output_is_not_available",
+            speaking_without_an_audio_output_is_not_available,
+        ),
+        (
+            "queued_utterances_are_all_spoken_in_order",
+            queued_utterances_are_all_spoken_in_order,
+        ),
+        (
+            "an_interrupt_replaces_the_current_one_and_keeps_the_queue",
+            an_interrupt_replaces_the_current_one_and_keeps_the_queue,
+        ),
+        (
+            "stop_cancels_the_current_one_and_the_queue",
+            stop_cancels_the_current_one_and_the_queue,
+        ),
+        #[cfg(not(target_os = "android"))]
+        (
+            "pause_holds_the_utterance_until_resume",
+            pause_holds_the_utterance_until_resume,
+        ),
+        (
+            "a_stop_after_an_early_pause_leaves_the_next_utterance_audible",
+            a_stop_after_an_early_pause_leaves_the_next_utterance_audible,
+        ),
+        ("silence_delays_the_speech", silence_delays_the_speech),
+        (
+            "voices_and_languages_are_listed_without_a_second_init",
+            voices_and_languages_are_listed_without_a_second_init,
+        ),
+        (
+            "rate_one_is_about_three_times_normal_and_zero_about_half",
+            rate_one_is_about_three_times_normal_and_zero_about_half,
+        ),
+        (
+            "a_language_set_after_a_voice_wins",
+            a_language_set_after_a_voice_wins,
+        ),
+        (
+            "synthesis_works_while_speech_plays",
+            synthesis_works_while_speech_plays,
+        ),
+    ];
+    let chosen: Vec<(&str, fn())> = tests
+        .iter()
+        .copied()
+        .filter(|(name, _)| {
+            filters.is_empty()
+                || filters.iter().any(|filter| {
+                    if exact {
+                        name == filter
+                    } else {
+                        name.contains(filter.as_str())
+                    }
+                })
+        })
+        .collect();
+    thread::spawn(|| {
+        thread::sleep(SUITE_BOUND);
+        println!("FAILED: the platform tests ran past {SUITE_BOUND:?}");
+        std::process::exit(101);
+    });
+    #[cfg(target_vendor = "apple")]
+    without_a_main_run_loop();
+    let worker = thread::spawn(move || {
+        let mut failed = Vec::new();
+        for (name, test) in &chosen {
+            println!("test {name} ...");
+            match std::panic::catch_unwind(test) {
+                Ok(()) => println!("test {name} ... ok"),
+                Err(_) => {
+                    println!("test {name} ... FAILED");
+                    failed.push(*name);
+                }
+            }
+        }
+        let passed = chosen.len() - failed.len();
+        println!("{passed} passed; {} failed: {failed:?}", failed.len());
+        failed.is_empty()
+    });
+    #[cfg(target_vendor = "apple")]
+    while !worker.is_finished() {
+        main_run_loop::run_for_a_moment();
+    }
+    if !worker.join().unwrap_or(false) {
+        std::process::exit(101);
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn without_a_main_run_loop() {
+    run(async |speech, log| {
+        speech.await_speak_completion(true);
+        let spoken = bounded(speech.speak("one two", true)).await;
+        let events = log.seen().clone();
+        println!("without a running main loop: speak {spoken:?}, events {events:?}");
+        if let Err(error) = spoken {
+            assert_eq!(error.code(), "ERR_TTS_BACKEND");
+        }
+        let wav = bounded(speech.synthesize("one two"))
+            .await
+            .map(|wav| wav.len());
+        println!("without a running main loop: synthesize {wav:?}");
+        if let Err(error) = wav {
+            assert_eq!(error.code(), "ERR_TTS_BACKEND");
+        }
+    });
+}
 
 fn real() -> bool {
     std::env::var_os("NSH_TTS_REAL").is_some()
@@ -160,7 +309,6 @@ async fn say(speech: &Speech, text: &str, interrupt: bool) -> UtteranceId {
     bounded(speech.speak(text, interrupt)).await.expect("speak")
 }
 
-#[test]
 fn an_awaited_speak_reports_start_progress_and_finish() {
     play(async |speech, log| {
         speech.await_speak_completion(true);
@@ -185,7 +333,6 @@ fn an_awaited_speak_reports_start_progress_and_finish() {
     });
 }
 
-#[test]
 #[cfg(windows)]
 fn speaking_without_an_audio_output_is_not_available() {
     if real() && sound_output() {
@@ -202,7 +349,6 @@ fn speaking_without_an_audio_output_is_not_available() {
     });
 }
 
-#[test]
 fn queued_utterances_are_all_spoken_in_order() {
     play(async |speech, log| {
         let a = say(&speech, "first of the list", true).await;
@@ -213,7 +359,6 @@ fn queued_utterances_are_all_spoken_in_order() {
     });
 }
 
-#[test]
 fn an_interrupt_replaces_the_current_one_and_keeps_the_queue() {
     play(async |speech, log| {
         let a = say(&speech, SENTENCE, true).await;
@@ -225,7 +370,6 @@ fn an_interrupt_replaces_the_current_one_and_keeps_the_queue() {
     });
 }
 
-#[test]
 fn stop_cancels_the_current_one_and_the_queue() {
     play(async |speech, log| {
         let a = say(&speech, SENTENCE, true).await;
@@ -241,7 +385,6 @@ fn stop_cancels_the_current_one_and_the_queue() {
     });
 }
 
-#[test]
 #[cfg(not(target_os = "android"))]
 fn pause_holds_the_utterance_until_resume() {
     play(async |speech, log| {
@@ -257,7 +400,6 @@ fn pause_holds_the_utterance_until_resume() {
     });
 }
 
-#[test]
 fn a_stop_after_an_early_pause_leaves_the_next_utterance_audible() {
     play(async |speech, log| {
         let a = say(&speech, SENTENCE, true).await;
@@ -279,7 +421,6 @@ async fn spoken_for(speech: &Speech, log: &Log, text: &str) -> Duration {
     started.elapsed()
 }
 
-#[test]
 fn silence_delays_the_speech() {
     play(async |speech, log| {
         spoken_for(&speech, &log, "warm up").await;
@@ -294,7 +435,6 @@ fn silence_delays_the_speech() {
     });
 }
 
-#[test]
 fn voices_and_languages_are_listed_without_a_second_init() {
     run(async |speech, _log| {
         let voices = bounded(speech.voices()).await;
@@ -334,7 +474,6 @@ async fn synthesized(speech: &Speech, text: &str) -> Result<Vec<u8>, SpeechError
     bounded(speech.synthesize(text)).await
 }
 
-#[test]
 fn rate_one_is_about_three_times_normal_and_zero_about_half() {
     run(async |speech, _log| {
         if !HAS_SYNTHESIS {
@@ -357,7 +496,6 @@ fn rate_one_is_about_three_times_normal_and_zero_about_half() {
     });
 }
 
-#[test]
 fn a_language_set_after_a_voice_wins() {
     run(async |speech, _log| {
         if !HAS_SYNTHESIS {
@@ -390,7 +528,6 @@ fn a_language_set_after_a_voice_wins() {
     });
 }
 
-#[test]
 fn synthesis_works_while_speech_plays() {
     play(async |speech, log| {
         if !HAS_SYNTHESIS {

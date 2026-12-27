@@ -129,7 +129,7 @@ jobs:
           xcrun simctl boot "$udid"
           xcrun simctl bootstatus "$udid"
           cargo test -p nsh-text-to-speech --target aarch64-apple-ios-sim --lib
-          # why: AVSpeechSynthesizer sent a bare test binary no callback and no audio, so speech runs in an app.
+          # why: AVSpeechSynthesizer answers on the main run loop, which an app runs and a libtest binary does not.
           cd tests/device
           nsh test --target ios --device "$udid" device.test.tsx
 
