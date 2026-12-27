@@ -1,0 +1,112 @@
+{
+  "$schema": "https://supernsh.dev/schemas/site-docs.v1.json",
+  "slug": "text-to-speech",
+  "name": "nsh-text-to-speech",
+  "shortName": "Text to Speech",
+  "tagline": "Read text aloud in Native Shell Rust and TSX apps with each platform's own speech engine.",
+  "surface": "Rust + TSX",
+  "install": {
+    "tsx": "nsh add nsh-text-to-speech",
+    "rust": "cargo add nsh-text-to-speech"
+  },
+  "targets": [
+    "iOS",
+    "macOS",
+    "Android",
+    "Windows",
+    "Linux",
+    "Web"
+  ],
+  "features": [
+    {
+      "title": "Platform engines",
+      "body": "AVSpeechSynthesizer, Android TextToSpeech, Windows speech synthesis, speech-dispatcher and the Web Speech API."
+    },
+    {
+      "title": "Queue or interrupt",
+      "body": "Each speak call either replaces what is playing or waits its turn."
+    },
+    {
+      "title": "Utterance events",
+      "body": "Start, progress, finish, cancel and error. Windows and Linux send no progress."
+    },
+    {
+      "title": "WAV synthesis on three engines",
+      "body": "Apple, Android and Windows return WAV bytes. Linux and the web fail with ERR_TTS_NOT_AVAILABLE."
+    },
+    {
+      "title": "Test doubles",
+      "body": "TSX has memoryBackend at nsh-text-to-speech/memory, and the crate exports FakeBackend."
+    }
+  ],
+  "examples": [
+    {
+      "label": "TSX",
+      "file": "snippets/hero.tsx",
+      "displayFile": "src/speech/greet.ts",
+      "lang": "typescript"
+    },
+    {
+      "label": "Rust",
+      "file": "snippets/hero.rs",
+      "displayFile": "src/speech/greet.rs",
+      "lang": "rust"
+    }
+  ],
+  "groups": [
+    {
+      "label": "Getting Started",
+      "tab": "get-started",
+      "items": [
+        {
+          "slug": "overview",
+          "file": "overview.md",
+          "title": "Overview & Installation",
+          "lang": "both"
+        }
+      ]
+    },
+    {
+      "label": "Guides",
+      "tab": "guides",
+      "items": [
+        {
+          "slug": "guides/speaking",
+          "file": "guides/speaking.md",
+          "title": "Speaking & Events",
+          "lang": "both"
+        },
+        {
+          "slug": "guides/voices-and-synthesis",
+          "file": "guides/voices-and-synthesis.md",
+          "title": "Voices, Settings & WAV",
+          "lang": "both"
+        }
+      ]
+    },
+    {
+      "label": "Examples",
+      "tab": "examples",
+      "items": [
+        {
+          "slug": "examples/basic",
+          "file": "examples/basic.md",
+          "title": "Speak and Stop",
+          "lang": "both"
+        }
+      ]
+    },
+    {
+      "label": "API Reference",
+      "tab": "api",
+      "items": [
+        {
+          "slug": "api/rust-and-tsx",
+          "file": "api/rust-and-tsx.md",
+          "title": "Rust & TSX API",
+          "lang": "both"
+        }
+      ]
+    }
+  ]
+}
