@@ -34,6 +34,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSArray",
     "NSEnumerator",
     "NSString",
+    "NSError",
     "NSRunLoop",
 ] }
 objc2-avf-audio = { version = "0.3", default-features = false, features = [
@@ -41,6 +42,8 @@ objc2-avf-audio = { version = "0.3", default-features = false, features = [
     "block2",
     "AVAudioBuffer",
     "AVAudioFormat",
+    "AVAudioSession",
+    "AVAudioSessionTypes",
     "AVAudioTypes",
     "AVSpeechSynthesis",
 ] }
