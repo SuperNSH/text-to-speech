@@ -42,6 +42,27 @@ fn run(test: impl AsyncFnOnce(Speech, Log)) {
         });
 }
 
+#[cfg(windows)]
+fn sound_output() -> bool {
+    use windows::Media::Devices::{AudioDeviceRole, MediaDevice};
+    !MediaDevice::GetDefaultAudioRenderId(AudioDeviceRole::Default)
+        .expect("Windows names its default audio output")
+        .is_empty()
+}
+
+#[cfg(not(windows))]
+fn sound_output() -> bool {
+    true
+}
+
+fn play(test: impl AsyncFnOnce(Speech, Log)) {
+    if real() && !sound_output() {
+        println!("NOT TESTED: this machine has no audio output, so nothing can be played");
+        return;
+    }
+    run(test);
+}
+
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(BOUND, future)
         .await
@@ -135,7 +156,7 @@ async fn say(speech: &Speech, text: &str, interrupt: bool) -> UtteranceId {
 
 #[test]
 fn an_awaited_speak_reports_start_progress_and_finish() {
-    run(async |speech, log| {
+    play(async |speech, log| {
         speech.await_speak_completion(true);
         let id = say(&speech, SENTENCE, true).await;
         log.ended(1).await;
@@ -159,8 +180,25 @@ fn an_awaited_speak_reports_start_progress_and_finish() {
 }
 
 #[test]
+#[cfg(windows)]
+fn speaking_without_an_audio_output_is_not_available() {
+    if real() && sound_output() {
+        println!("NOT TESTED: this machine has an audio output");
+        return;
+    }
+    run(async |speech, _log| {
+        speech.await_speak_completion(true);
+        let error = bounded(speech.speak("nobody hears this", true))
+            .await
+            .expect_err("nothing can play it");
+        assert_eq!(error.code(), "ERR_TTS_NOT_AVAILABLE");
+        assert_eq!(error.status(), Some(i64::from(0xC00D_36FA_u32 as i32)));
+    });
+}
+
+#[test]
 fn queued_utterances_are_all_spoken_in_order() {
-    run(async |speech, log| {
+    play(async |speech, log| {
         let a = say(&speech, "first of the list", true).await;
         let b = say(&speech, "second of the list", false).await;
         let c = say(&speech, "third of the list", false).await;
@@ -171,7 +209,7 @@ fn queued_utterances_are_all_spoken_in_order() {
 
 #[test]
 fn an_interrupt_replaces_the_current_one_and_keeps_the_queue() {
-    run(async |speech, log| {
+    play(async |speech, log| {
         let a = say(&speech, SENTENCE, true).await;
         let b = say(&speech, "waiting in line", false).await;
         log.started(a).await;
@@ -183,7 +221,7 @@ fn an_interrupt_replaces_the_current_one_and_keeps_the_queue() {
 
 #[test]
 fn stop_cancels_the_current_one_and_the_queue() {
-    run(async |speech, log| {
+    play(async |speech, log| {
         let a = say(&speech, SENTENCE, true).await;
         let b = say(&speech, "waiting in line", false).await;
         log.started(a).await;
@@ -200,7 +238,7 @@ fn stop_cancels_the_current_one_and_the_queue() {
 #[test]
 #[cfg(not(target_os = "android"))]
 fn pause_holds_the_utterance_until_resume() {
-    run(async |speech, log| {
+    play(async |speech, log| {
         let a = say(&speech, SENTENCE, true).await;
         log.started(a).await;
         bounded(speech.pause()).await.expect("pause");
@@ -215,7 +253,7 @@ fn pause_holds_the_utterance_until_resume() {
 
 #[test]
 fn a_stop_after_an_early_pause_leaves_the_next_utterance_audible() {
-    run(async |speech, log| {
+    play(async |speech, log| {
         let a = say(&speech, SENTENCE, true).await;
         let _ = bounded(speech.pause()).await;
         bounded(speech.stop()).await.expect("stop");
@@ -237,7 +275,7 @@ async fn spoken_for(speech: &Speech, log: &Log, text: &str) -> Duration {
 
 #[test]
 fn silence_delays_the_speech() {
-    run(async |speech, log| {
+    play(async |speech, log| {
         spoken_for(&speech, &log, "warm up").await;
         let plain = spoken_for(&speech, &log, "hello").await;
         bounded(speech.set_silence(3000)).await.expect("silence");
@@ -348,7 +386,7 @@ fn a_language_set_after_a_voice_wins() {
 
 #[test]
 fn synthesis_works_while_speech_plays() {
-    run(async |speech, log| {
+    play(async |speech, log| {
         if !HAS_SYNTHESIS {
             return;
         }
