@@ -46,7 +46,7 @@ jobs:
   rust:
     name: rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -73,6 +73,12 @@ jobs:
           speech-dispatcher --spawn
           timeout 60 spd-say --wait "speech dispatcher is running"
           spd-say --list-output-modules
+      - name: Install NSH
+        if: runner.os == 'macOS'
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       # why: kache saves even when a job fails, and GitHub never replaces a saved cache, so it starts after installs.
       - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
         with:
@@ -115,15 +121,17 @@ jobs:
         run: cargo clippy -p nsh-text-to-speech --target aarch64-apple-ios --target aarch64-apple-ios-sim --all-targets --all-features -- -D warnings
       - name: Test in an iOS simulator
         if: ${{ !cancelled() && runner.os == 'macOS' }}
-        timeout-minutes: 30
+        timeout-minutes: 45
         env:
-          SIMCTL_CHILD_NSH_TTS_REAL: "1"
           CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER: xcrun simctl spawn booted
         run: |
           udid=$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name | startswith("iPhone"))] | last | .udid')
           xcrun simctl boot "$udid"
           xcrun simctl bootstatus "$udid"
-          cargo test -p nsh-text-to-speech --target aarch64-apple-ios-sim --lib --test platform --no-fail-fast -- --nocapture --test-threads=1
+          cargo test -p nsh-text-to-speech --target aarch64-apple-ios-sim --lib
+          # why: AVSpeechSynthesizer reports on the main run loop, which a bare test binary never runs.
+          cd tests/device
+          nsh test --target ios --device "$udid" device.test.tsx
 
   package:
     runs-on: ubuntu-latest
