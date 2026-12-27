@@ -95,6 +95,17 @@ fn speak_rejects_blank_text() {
 }
 
 #[test]
+fn speak_counts_the_limit_in_utf16_units() {
+    let (speech, fake) = speech_with_fake();
+    run(async {
+        fake.set_max_speech_input_length(Some(3));
+        let error = speech.speak("\u{1F600}\u{1F600}", true).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+        assert_eq!(fake.speaks(), 0);
+    });
+}
+
+#[test]
 fn speak_rejects_oversize_text() {
     let (speech, fake) = speech_with_fake();
     run(async {

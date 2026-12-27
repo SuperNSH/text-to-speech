@@ -1,0 +1,361 @@
+use std::{
+    future::Future,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
+};
+
+use nsh_text_to_speech::{Speech, SpeechError, UtteranceEvent, UtteranceEventKind, UtteranceId};
+
+const SENTENCE: &str = "one two three four five six seven eight nine ten";
+const BOUND: Duration = Duration::from_secs(60);
+const HAS_SYNTHESIS: bool = cfg!(not(target_os = "linux"));
+
+fn real() -> bool {
+    std::env::var_os("NSH_TTS_REAL").is_some()
+}
+
+fn turn() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn run(test: impl AsyncFnOnce(Speech, Log)) {
+    if !real() {
+        return;
+    }
+    let _turn = turn();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let speech = Speech::new().expect("this target has a backend");
+            bounded(speech.init()).await.expect("the engine starts");
+            let log = Log::default();
+            let sink = log.clone();
+            speech.set_event_handler(move |event| sink.push(event));
+            test(speech.clone(), log).await;
+            bounded(speech.stop()).await.expect("stop");
+        });
+}
+
+async fn bounded<T>(future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(BOUND, future)
+        .await
+        .expect("the call settles")
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<(Instant, UtteranceEvent)>>>);
+
+impl Log {
+    fn push(&self, event: UtteranceEvent) {
+        self.0.lock().unwrap().push((Instant::now(), event));
+    }
+
+    fn kinds(&self, id: UtteranceId) -> Vec<&'static str> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, event)| event.utterance_id == id)
+            .map(|(_, event)| name(&event.kind))
+            .collect()
+    }
+
+    fn ends(&self) -> Vec<(UtteranceId, &'static str)> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, event)| {
+                matches!(
+                    event.kind,
+                    UtteranceEventKind::Finish
+                        | UtteranceEventKind::Cancel
+                        | UtteranceEventKind::Error(_)
+                )
+            })
+            .map(|(_, event)| (event.utterance_id, name(&event.kind)))
+            .collect()
+    }
+
+    fn ranges(&self, id: UtteranceId) -> Vec<(u64, u64)> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, event)| event.utterance_id == id)
+            .filter_map(|(_, event)| match event.kind {
+                UtteranceEventKind::Progress { location, length } => Some((location, length)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn until(&self, what: &str, done: impl Fn(&Log) -> bool) {
+        let started = Instant::now();
+        while !done(self) {
+            assert!(
+                started.elapsed() < BOUND,
+                "timed out waiting for {what}; saw {:?}",
+                self.0.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn started(&self, id: UtteranceId) {
+        self.until("the start", |log| log.kinds(id).contains(&"start"))
+            .await;
+    }
+
+    async fn ended(&self, count: usize) {
+        self.until("the ends", |log| log.ends().len() >= count)
+            .await;
+    }
+}
+
+fn name(kind: &UtteranceEventKind) -> &'static str {
+    match kind {
+        UtteranceEventKind::Start => "start",
+        UtteranceEventKind::Progress { .. } => "progress",
+        UtteranceEventKind::Finish => "finish",
+        UtteranceEventKind::Cancel => "cancel",
+        UtteranceEventKind::Error(_) => "error",
+    }
+}
+
+async fn say(speech: &Speech, text: &str, interrupt: bool) -> UtteranceId {
+    bounded(speech.speak(text, interrupt)).await.expect("speak")
+}
+
+#[test]
+fn an_awaited_speak_reports_start_progress_and_finish() {
+    run(async |speech, log| {
+        speech.await_speak_completion(true);
+        let id = say(&speech, SENTENCE, true).await;
+        log.ended(1).await;
+        let kinds = log.kinds(id);
+        assert_eq!(kinds.first(), Some(&"start"), "{kinds:?}");
+        assert_eq!(kinds.last(), Some(&"finish"), "{kinds:?}");
+        let ranges = log.ranges(id);
+        assert!(ranges.len() >= 5, "word progress: {ranges:?}");
+        let units = SENTENCE.encode_utf16().count() as u64;
+        assert!(
+            ranges
+                .iter()
+                .all(|(location, length)| location + length <= units),
+            "{ranges:?}"
+        );
+        assert!(
+            ranges.windows(2).all(|pair| pair[0].0 <= pair[1].0),
+            "{ranges:?}"
+        );
+    });
+}
+
+#[test]
+fn queued_utterances_are_all_spoken_in_order() {
+    run(async |speech, log| {
+        let a = say(&speech, "first of the list", true).await;
+        let b = say(&speech, "second of the list", false).await;
+        let c = say(&speech, "third of the list", false).await;
+        log.ended(3).await;
+        assert_eq!(log.ends(), [(a, "finish"), (b, "finish"), (c, "finish")]);
+    });
+}
+
+#[test]
+fn an_interrupt_replaces_the_current_one_and_keeps_the_queue() {
+    run(async |speech, log| {
+        let a = say(&speech, SENTENCE, true).await;
+        let b = say(&speech, "waiting in line", false).await;
+        log.started(a).await;
+        let c = say(&speech, "breaking in", true).await;
+        log.ended(3).await;
+        assert_eq!(log.ends(), [(a, "cancel"), (c, "finish"), (b, "finish")]);
+    });
+}
+
+#[test]
+fn stop_cancels_the_current_one_and_the_queue() {
+    run(async |speech, log| {
+        let a = say(&speech, SENTENCE, true).await;
+        let b = say(&speech, "waiting in line", false).await;
+        log.started(a).await;
+        bounded(speech.stop()).await.expect("stop");
+        log.ended(2).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut ends = log.ends();
+        ends.sort_unstable();
+        assert_eq!(ends, [(a, "cancel"), (b, "cancel")]);
+        assert!(!bounded(speech.is_speaking()).await.expect("is_speaking"));
+    });
+}
+
+#[test]
+#[cfg(not(target_os = "android"))]
+fn pause_holds_the_utterance_until_resume() {
+    run(async |speech, log| {
+        let a = say(&speech, SENTENCE, true).await;
+        log.started(a).await;
+        bounded(speech.pause()).await.expect("pause");
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(log.ends(), [], "a paused utterance does not end");
+        assert!(bounded(speech.is_speaking()).await.expect("is_speaking"));
+        bounded(speech.resume()).await.expect("resume");
+        log.ended(1).await;
+        assert_eq!(log.ends(), [(a, "finish")]);
+    });
+}
+
+#[test]
+fn a_stop_after_an_early_pause_leaves_the_next_utterance_audible() {
+    run(async |speech, log| {
+        let a = say(&speech, SENTENCE, true).await;
+        let _ = bounded(speech.pause()).await;
+        bounded(speech.stop()).await.expect("stop");
+        log.ended(1).await;
+        let b = say(&speech, "still here", false).await;
+        log.ended(2).await;
+        assert_eq!(log.ends(), [(a, "cancel"), (b, "finish")]);
+    });
+}
+
+async fn spoken_for(speech: &Speech, log: &Log, text: &str) -> Duration {
+    let before = log.ends().len();
+    let started = Instant::now();
+    say(speech, text, true).await;
+    log.ended(before + 1).await;
+    assert_eq!(log.ends().last().map(|end| end.1), Some("finish"));
+    started.elapsed()
+}
+
+#[test]
+fn silence_delays_the_speech() {
+    run(async |speech, log| {
+        spoken_for(&speech, &log, "warm up").await;
+        let plain = spoken_for(&speech, &log, "hello").await;
+        bounded(speech.set_silence(3000)).await.expect("silence");
+        let delayed = spoken_for(&speech, &log, "hello").await;
+        bounded(speech.set_silence(0)).await.expect("silence");
+        assert!(
+            delayed > plain + Duration::from_millis(2300),
+            "plain {plain:?}, delayed {delayed:?}"
+        );
+    });
+}
+
+#[test]
+fn voices_and_languages_are_listed_without_a_second_init() {
+    run(async |speech, _log| {
+        let voices = bounded(speech.voices()).await;
+        assert!(!voices.is_empty());
+        assert!(!bounded(speech.languages()).await.is_empty());
+        assert!(bounded(speech.is_language_available("en-US")).await);
+        bounded(speech.set_language("en-US"))
+            .await
+            .expect("language");
+        assert!(!bounded(speech.engines()).await.is_empty());
+    });
+}
+
+fn seconds(wav: &[u8]) -> f64 {
+    assert_eq!(&wav[0..4], b"RIFF");
+    assert_eq!(&wav[8..12], b"WAVE");
+    let mut at = 12;
+    let mut bytes_per_second = 0;
+    while at + 8 <= wav.len() {
+        let size = u32::from_le_bytes(wav[at + 4..at + 8].try_into().unwrap()) as usize;
+        match &wav[at..at + 4] {
+            b"fmt " => {
+                bytes_per_second = u32::from_le_bytes(wav[at + 16..at + 20].try_into().unwrap());
+            }
+            b"data" => {
+                let data = size.min(wav.len() - at - 8);
+                return data as f64 / f64::from(bytes_per_second);
+            }
+            _ => {}
+        }
+        at += 8 + size + size % 2;
+    }
+    panic!("no data chunk");
+}
+
+async fn synthesized(speech: &Speech, text: &str) -> Result<Vec<u8>, SpeechError> {
+    bounded(speech.synthesize(text)).await
+}
+
+#[test]
+fn rate_one_is_about_three_times_normal_and_zero_about_half() {
+    run(async |speech, _log| {
+        if !HAS_SYNTHESIS {
+            return;
+        }
+        bounded(speech.set_language("en-US"))
+            .await
+            .expect("language");
+        let text = [SENTENCE; 4].join(" ");
+        let mut lengths = Vec::new();
+        for rate in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            bounded(speech.set_speech_rate(rate)).await.expect("rate");
+            lengths.push(seconds(&synthesized(&speech, &text).await.expect("wav")));
+        }
+        bounded(speech.set_speech_rate(0.5)).await.expect("rate");
+        println!("seconds at rate 0, 0.25, 0.5, 0.75, 1: {lengths:?}");
+        let speed = |index: usize| lengths[2] / lengths[index];
+        assert!((0.4..0.65).contains(&speed(0)), "{lengths:?}");
+        assert!((2.4..3.6).contains(&speed(4)), "{lengths:?}");
+    });
+}
+
+#[test]
+fn a_language_set_after_a_voice_wins() {
+    run(async |speech, _log| {
+        if !HAS_SYNTHESIS {
+            return;
+        }
+        let voices = bounded(speech.voices()).await;
+        let Some(other) = voices
+            .iter()
+            .find(|voice| voice.installed && !voice.language.to_lowercase().starts_with("en"))
+        else {
+            println!("no non-English voice on this host");
+            return;
+        };
+        let text = SENTENCE;
+        bounded(speech.set_language("en-US"))
+            .await
+            .expect("language");
+        let english = synthesized(&speech, text).await.expect("wav").len();
+        bounded(speech.set_voice(&other.id)).await.expect("voice");
+        let foreign = synthesized(&speech, text).await.expect("wav").len();
+        bounded(speech.set_language("en-US"))
+            .await
+            .expect("language");
+        let back = synthesized(&speech, text).await.expect("wav").len();
+        println!(
+            "english {english}, {} {foreign}, english again {back}",
+            other.id
+        );
+        assert!(back.abs_diff(english) < back.abs_diff(foreign));
+    });
+}
+
+#[test]
+fn synthesis_works_while_speech_plays() {
+    run(async |speech, log| {
+        if !HAS_SYNTHESIS {
+            return;
+        }
+        let a = say(&speech, SENTENCE, true).await;
+        log.started(a).await;
+        let wav = synthesized(&speech, "rendered on the side")
+            .await
+            .expect("wav");
+        assert!(seconds(&wav) > 0.3);
+        log.ended(1).await;
+        assert_eq!(log.ends(), [(a, "finish")]);
+    });
+}

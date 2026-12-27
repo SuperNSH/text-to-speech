@@ -557,7 +557,105 @@ impl Backend for NativeBackend {
 
 #[cfg(all(test, target_arch = "wasm32"))]
 mod tests {
+    use wasm_bindgen_futures::JsFuture;
+    use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
+
     use super::*;
+
+    wasm_bindgen_test_configure!(run_in_browser);
+
+    #[wasm_bindgen(inline_js = "
+        export function install(loaded) {
+            const voice = (uri, lang) => Object.create(SpeechSynthesisVoice.prototype, {
+                voiceURI: { value: uri }, name: { value: uri }, lang: { value: lang }, localService: { value: true },
+            });
+            const all = [voice('fr', 'fr-FR'), voice('de', 'de-DE'), voice('en', 'en-US')];
+            const synthesis = new EventTarget();
+            let voices = loaded ? all : [];
+            synthesis.spoken = [];
+            synthesis.speaking = false;
+            synthesis.getVoices = () => {
+                if (voices.length === 0 && !synthesis.loading) {
+                    synthesis.loading = true;
+                    setTimeout(() => {
+                        voices = all;
+                        synthesis.dispatchEvent(new Event('voiceschanged'));
+                    }, 50);
+                }
+                return voices;
+            };
+            synthesis.speak = (utterance) => synthesis.spoken.push(utterance);
+            synthesis.cancel = () => {};
+            synthesis.pause = () => {};
+            synthesis.resume = () => {};
+            Object.defineProperty(window, 'speechSynthesis', { configurable: true, value: synthesis });
+            window.SpeechSynthesisUtterance = class {
+                constructor(text) { this.text = text; this.lang = ''; this.voice = null; this.pitch = 1; this.rate = 1; }
+            };
+        }
+        export function spoken() {
+            return window.speechSynthesis.spoken.map((u) => [u.text, u.voice ? u.voice.voiceURI : '', u.lang, u.pitch, u.rate].join('|'));
+        }
+        export function later(ms) {
+            return new Promise((resolve) => setTimeout(resolve, ms));
+        }
+    ")]
+    unsafe extern "C" {
+        fn install(loaded: bool);
+        fn spoken() -> Vec<String>;
+        fn later(ms: i32) -> js_sys::Promise;
+    }
+
+    async fn wait(ms: i32) {
+        JsFuture::from(later(ms)).await.unwrap();
+    }
+
+    async fn said(text: &str) -> Vec<String> {
+        NativeBackend
+            .speak(text, true, Box::new(|_| ()))
+            .await
+            .unwrap();
+        wait(20).await;
+        spoken()
+    }
+
+    #[wasm_bindgen_test]
+    async fn voices_wait_for_the_browser_to_load_them() {
+        install(false);
+        let voices = NativeBackend.voices().await.unwrap();
+        assert_eq!(voices.len(), 3);
+    }
+
+    #[wasm_bindgen_test]
+    async fn languages_wait_for_the_browser_to_load_them() {
+        install(false);
+        let languages = NativeBackend.languages().await.unwrap();
+        assert_eq!(languages, ["de-DE", "en-US", "fr-FR"]);
+    }
+
+    #[wasm_bindgen_test]
+    async fn an_unknown_language_is_refused() {
+        install(false);
+        let error = NativeBackend.set_language("xx-XX").await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LanguageNotSupported);
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_language_set_after_a_voice_wins() {
+        install(true);
+        NativeBackend.set_voice("fr").await.unwrap();
+        NativeBackend.set_language("de-DE").await.unwrap();
+        let spoken = said("hallo").await;
+        assert!(
+            spoken.last().unwrap().starts_with("hallo||de-DE|"),
+            "{spoken:?}"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn normal_pitch_is_the_browser_default() {
+        assert!(close(map_pitch(1.0), 1.0));
+    }
 
     fn close(left: f32, right: f32) -> bool {
         (left - right).abs() < 1e-4

@@ -778,6 +778,15 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_during_synthesis_leaves_nothing_paused() {
+        let mut inner = inner_of(&[]);
+        inner.starting = true;
+        inner.paused = true;
+        let _ = take_stopped(&mut inner);
+        assert!(!inner.paused);
+    }
+
+    #[test]
     fn a_stop_takes_the_whole_waiting_queue_in_order() {
         let mut inner = inner_of(&[5, 9]);
         inner.starting = true;

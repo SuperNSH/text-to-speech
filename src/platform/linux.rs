@@ -1025,6 +1025,28 @@ mod tests {
     use ssip_client_async::{EventId, StatusLine, constants::EVENT_INDEX_MARK};
 
     #[test]
+    fn a_dead_link_is_replaced_without_deadlocking() {
+        let (commands, _mailbox) = mpsc::channel();
+        *lock_link() = Some(Arc::new(Link {
+            id: u64::MAX,
+            commands,
+            alive: Arc::new(AtomicBool::new(false)),
+        }));
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(session());
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(Duration::from_secs(30))
+            .expect("session() returns");
+    }
+
+    #[test]
     fn normalized_settings_map_onto_ssip_hundred_steps() {
         assert_eq!(ssip_rate(0.0), -100);
         assert_eq!(ssip_rate(0.5), 0);
