@@ -4,6 +4,7 @@ mod fake;
 mod options;
 mod platform;
 mod speech;
+mod watch;
 
 use nsh_core::prelude::*;
 use tokio::sync::mpsc;
@@ -13,6 +14,7 @@ pub use error::{ErrorKind, SpeechError};
 pub use fake::FakeBackend;
 pub use options::{Engine, UtteranceEvent, UtteranceEventKind, UtteranceId, Voice};
 pub use speech::Speech;
+pub use watch::Device;
 
 #[derive(JsObject, Clone, Debug)]
 pub struct NativeVoice {
@@ -42,6 +44,8 @@ pub struct NativeUtteranceEvent {
     pub error_code: Option<String>,
     #[prop(skip_none)]
     pub error_message: Option<String>,
+    #[prop(skip_none)]
+    pub error_status: Option<f64>,
 }
 
 #[class]
@@ -109,6 +113,31 @@ impl NativeSpeech {
     pub async fn set_voice(this: Instance<Self>, voice: String) -> Result<(), JsError> {
         let speech = this.with(|native| native.speech.clone());
         speech.set_voice(&voice).await.map_err(into_js)
+    }
+
+    pub async fn is_available(this: Instance<Self>) -> Result<bool, JsError> {
+        let speech = this.with(|native| native.speech.clone());
+        Ok(speech.is_available().await)
+    }
+
+    pub async fn clear_voice(this: Instance<Self>) -> Result<(), JsError> {
+        let speech = this.with(|native| native.speech.clone());
+        speech.clear_voice().await.map_err(into_js)
+    }
+
+    pub async fn set_engine(this: Instance<Self>, engine: String) -> Result<(), JsError> {
+        let speech = this.with(|native| native.speech.clone());
+        speech.set_engine(&engine).await.map_err(into_js)
+    }
+
+    pub async fn set_ducking(this: Instance<Self>, on: bool) -> Result<(), JsError> {
+        let speech = this.with(|native| native.speech.clone());
+        speech.set_ducking(on).await.map_err(into_js)
+    }
+
+    pub async fn set_ignore_silent_switch(this: Instance<Self>, on: bool) -> Result<(), JsError> {
+        let speech = this.with(|native| native.speech.clone());
+        speech.set_ignore_silent_switch(on).await.map_err(into_js)
     }
 
     pub async fn set_speech_rate(this: Instance<Self>, rate: f32) -> Result<(), JsError> {
@@ -191,7 +220,11 @@ async fn deliver(
 }
 
 fn into_js(error: SpeechError) -> JsError {
-    JsError::Error(error.message().to_owned()).with_code(error.code())
+    let thrown = JsError::Error(error.message().to_owned()).with_code(error.code());
+    match error.status() {
+        Some(status) => thrown.with("status", status),
+        None => thrown,
+    }
 }
 
 fn to_native_voice(voice: Voice) -> NativeVoice {
@@ -213,6 +246,7 @@ fn to_native_engine(engine: Engine) -> NativeEngine {
 }
 
 fn to_native_event(event: UtteranceEvent) -> NativeUtteranceEvent {
+    let mut error_status = None;
     let (kind, location, length, error_code, error_message) = match event.kind {
         UtteranceEventKind::Start => ("start", None, None, None, None),
         UtteranceEventKind::Progress { location, length } => (
@@ -224,13 +258,16 @@ fn to_native_event(event: UtteranceEvent) -> NativeUtteranceEvent {
         ),
         UtteranceEventKind::Finish => ("finish", None, None, None, None),
         UtteranceEventKind::Cancel => ("cancel", None, None, None, None),
-        UtteranceEventKind::Error(error) => (
-            "error",
-            None,
-            None,
-            Some(error.code().to_owned()),
-            Some(error.message().to_owned()),
-        ),
+        UtteranceEventKind::Error(error) => {
+            error_status = error.status().map(|status| status as f64);
+            (
+                "error",
+                None,
+                None,
+                Some(error.code().to_owned()),
+                Some(error.message().to_owned()),
+            )
+        }
     };
     NativeUtteranceEvent {
         utterance_id: event.utterance_id,
@@ -239,6 +276,7 @@ fn to_native_event(event: UtteranceEvent) -> NativeUtteranceEvent {
         length,
         error_code,
         error_message,
+        error_status,
     }
 }
 
@@ -253,7 +291,22 @@ mod tests {
 
     use super::*;
 
+    fn time_limit() -> std::sync::mpsc::Sender<()> {
+        let (done, watching) = std::sync::mpsc::channel::<()>();
+        let test = std::thread::current().name().unwrap_or("a test").to_owned();
+        std::thread::spawn(move || {
+            let waited = watching.recv_timeout(std::time::Duration::from_secs(60));
+            if waited == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "{test} did not finish within 60 s");
+                std::process::exit(101);
+            }
+        });
+        done
+    }
+
     fn run<F: Future>(future: F) -> F::Output {
+        let _watchdog = time_limit();
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -287,6 +340,18 @@ mod tests {
         let error = into_js(SpeechError::new(ErrorKind::Busy).with_status(7));
         assert_eq!(error.code(), Some("ERR_TTS_BUSY"));
         assert_eq!(error.message(), ErrorKind::Busy.message());
+    }
+
+    #[test]
+    fn the_js_error_carries_the_engine_status() {
+        let error = into_js(SpeechError::new(ErrorKind::Backend).with_status(-8));
+        let JsError::Fields(fields) = error else {
+            panic!("an error with properties");
+        };
+        assert_eq!(
+            fields.field("status").and_then(|status| status.as_i64()),
+            Some(-8)
+        );
     }
 
     #[test]
@@ -354,6 +419,13 @@ mod tests {
         assert_eq!(
             error.error_message.as_deref(),
             Some(ErrorKind::SynthesisFailed.message())
+        );
+        assert_eq!(error.error_status, None);
+
+        let refused = SpeechError::new(ErrorKind::Backend).with_status(-8);
+        assert_eq!(
+            event(UtteranceEventKind::Error(refused)).error_status,
+            Some(-8.0)
         );
     }
 

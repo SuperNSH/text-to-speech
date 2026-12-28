@@ -2,6 +2,8 @@ import { expect, open, test } from "nsh/test";
 
 async function demo() {
   const app = await open("../App.tsx", { width: 420, height: 1800 });
+  await app.press("id:backend");
+  await app.waitFor("text:Memory");
   await app.waitFor("text:engine ready");
   return app;
 }

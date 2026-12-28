@@ -379,3 +379,110 @@ test("engines_and_languages_read_a_failed_list_as_empty", async () => {
   expect(await speech.languages()).toEqual([]);
   expect(await speech.isLanguageAvailable("en-US")).toBe(false);
 });
+
+test("is_available_reads_the_backend_and_a_fault_as_false", async () => {
+  expect(await new Speech({ backend: memoryBackend() }).isAvailable()).toBe(true);
+  expect(await new Speech({ backend: memoryBackend({ available: false }) }).isAvailable()).toBe(false);
+  const wedged: SpeechBackend = { ...memoryBackend(), isAvailable: () => Promise.reject(new Error("wedge")) };
+  expect(await new Speech({ backend: wedged }).isAvailable()).toBe(false);
+});
+
+test("voice_engine_and_audio_settings_reach_the_backend", async () => {
+  const voice = { id: "v", name: "V", language: "en-US", networkRequired: false, installed: true };
+  const backend = memoryBackend({ voices: [voice] });
+  const speech = new Speech({ backend });
+  await speech.setVoice("v");
+  await speech.clearVoice();
+  expect(backend.lastVoice()).toBe(undefined);
+  await speech.setEngine("com.google.android.tts");
+  expect(backend.lastEngine()).toBe("com.google.android.tts");
+  await expect(speech.setEngine("  ")).rejects.toMatchObject({ code: "ERR_TTS_INVALID_ARGUMENT" });
+  await expect(speech.setEngine("missing")).rejects.toMatchObject({ code: "ERR_TTS_ENGINE_MISSING" });
+  await speech.setDucking(true);
+  expect(backend.ducking()).toBe(true);
+  await speech.setIgnoreSilentSwitch(true);
+  expect(backend.ignoresSilentSwitch()).toBe(true);
+});
+
+test("a_backend_without_the_optional_calls_refuses_only_what_it_cannot_do", async () => {
+  const backend: SpeechBackend = {
+    ...memoryBackend(),
+    clearVoice: undefined,
+    setEngine: undefined,
+    setDucking: undefined,
+    setIgnoreSilentSwitch: undefined,
+  };
+  const speech = new Speech({ backend });
+  await expect(speech.clearVoice()).rejects.toMatchObject({ code: "ERR_TTS_NOT_AVAILABLE" });
+  await expect(speech.setDucking(true)).rejects.toMatchObject({ code: "ERR_TTS_NOT_AVAILABLE" });
+  await speech.setDucking(false);
+  await speech.setIgnoreSilentSwitch(true);
+  await speech.setEngine("com.google.android.tts");
+});
+
+function later(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+test("an_awaited_speak_that_never_starts_fails", async () => {
+  const backend = memoryBackend({ silent: true });
+  const speech = new Speech({ backend, startLimitMs: 100 });
+  const errors: unknown[] = [];
+  speech.addEventListener("tts-error", (event) => errors.push(event));
+  speech.awaitSpeakCompletion(true);
+  await expect(speech.speak("nobody says this")).rejects.toMatchObject({ code: "ERR_TTS_BACKEND" });
+  expect(backend.stops()).toBe(1);
+  expect(errors.length).toBe(1);
+});
+
+test("a_synthesize_that_never_answers_fails_and_frees_the_gate", async () => {
+  const backend = memoryBackend({ silent: true });
+  const speech = new Speech({ backend, synthesisLimitMs: 100 });
+  await expect(speech.synthesize("nobody renders this")).rejects.toMatchObject({ code: "ERR_TTS_BACKEND" });
+  await expect(speech.synthesize("again")).rejects.toMatchObject({ code: "ERR_TTS_BACKEND" });
+});
+
+test("a_started_utterance_and_the_one_queued_behind_it_outlast_the_start_limit", async () => {
+  const backend = memoryBackend();
+  const speech = new Speech({ backend, startLimitMs: 100 });
+  await speech.speak("long", false);
+  speech.awaitSpeakCompletion(true);
+  const queued = speech.speak("behind it", false);
+  await later(400);
+  expect(backend.finishUtterance()).toBe(true);
+  await later(400);
+  expect(backend.finishUtterance()).toBe(true);
+  await queued;
+  expect(backend.stops()).toBe(0);
+});
+
+test("speech_on_another_device_does_not_hold_back_the_start_limit", async () => {
+  const other = new Speech({ backend: memoryBackend() });
+  const speech = new Speech({ backend: memoryBackend({ silent: true }), startLimitMs: 100 });
+  await other.speak("still talking");
+  speech.awaitSpeakCompletion(true);
+  await expect(speech.speak("nobody says this")).rejects.toMatchObject({ code: "ERR_TTS_BACKEND" });
+});
+
+test("a_speak_behind_another_speech_on_the_same_device_outlasts_the_start_limit", async () => {
+  const backend = memoryBackend();
+  const first = new Speech({ backend });
+  const second = new Speech({ backend, startLimitMs: 100 });
+  await first.speak("long", false);
+  second.awaitSpeakCompletion(true);
+  const queued = second.speak("behind it", false);
+  await later(400);
+  expect(backend.finishUtterance()).toBe(true);
+  expect(backend.finishUtterance()).toBe(true);
+  await queued;
+  expect(backend.stops()).toBe(0);
+});
+
+test("silence_before_the_utterance_extends_the_start_limit", async () => {
+  const speech = new Speech({ backend: memoryBackend({ silent: true }), startLimitMs: 100 });
+  await speech.setSilence(400);
+  speech.awaitSpeakCompletion(true);
+  const asked = Date.now();
+  await expect(speech.speak("after a pause")).rejects.toMatchObject({ code: "ERR_TTS_BACKEND" });
+  expect(Date.now() - asked >= 450).toBe(true);
+});

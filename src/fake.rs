@@ -10,11 +10,13 @@ use crate::{
     backend::{Backend, BackendFuture, EventSink},
     error::{ErrorKind, SpeechError},
     options::{Engine, UtteranceEvent, UtteranceEventKind, UtteranceId, Voice},
+    watch::Device,
 };
 
 #[derive(Clone)]
 pub struct FakeBackend {
     state: Arc<Mutex<FakeState>>,
+    device: Device,
 }
 
 struct Pending {
@@ -50,6 +52,10 @@ struct FakeState {
     last_pitch: Option<f32>,
     last_volume: Option<f32>,
     last_silence: Option<u32>,
+    last_engine: Option<String>,
+    ducking: bool,
+    ignores_silent_switch: bool,
+    silent: bool,
 }
 
 impl Default for FakeBackend {
@@ -61,6 +67,7 @@ impl Default for FakeBackend {
 impl FakeBackend {
     pub fn new() -> Self {
         Self {
+            device: Device::default(),
             state: Arc::new(Mutex::new(FakeState {
                 init: Ok(()),
                 available: Ok(true),
@@ -108,6 +115,10 @@ impl FakeBackend {
                 last_pitch: None,
                 last_volume: None,
                 last_silence: None,
+                last_engine: None,
+                ducking: false,
+                ignores_silent_switch: false,
+                silent: false,
             })),
         }
     }
@@ -158,6 +169,11 @@ impl FakeBackend {
 
     pub fn hold_synthesize(&self) {
         self.lock().synth_hold = Some(Arc::new(Notify::new()));
+    }
+
+    pub fn stay_silent(&self) {
+        self.lock().silent = true;
+        self.hold_synthesize();
     }
 
     pub fn release_synthesize(&self) {
@@ -225,6 +241,18 @@ impl FakeBackend {
 
     pub fn last_silence(&self) -> Option<u32> {
         self.lock().last_silence
+    }
+
+    pub fn last_engine(&self) -> Option<String> {
+        self.lock().last_engine.clone()
+    }
+
+    pub fn ducking(&self) -> bool {
+        self.lock().ducking
+    }
+
+    pub fn ignores_silent_switch(&self) -> bool {
+        self.lock().ignores_silent_switch
     }
 
     pub fn progress_utterance(&self, location: u64, length: u64) -> bool {
@@ -297,6 +325,10 @@ fn fire(sink: &EventSink, id: UtteranceId, kind: UtteranceEventKind) {
 }
 
 impl Backend for FakeBackend {
+    fn device(&self) -> Device {
+        self.device.clone()
+    }
+
     fn init(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
         Box::pin(ready(self.lock().init.clone()))
     }
@@ -330,6 +362,9 @@ impl Backend for FakeBackend {
             let pending = Pending { id, sink: on_event };
             if state.pending.is_some() {
                 state.queue.push_back(pending);
+                queued = Some(id);
+            } else if state.silent {
+                state.pending = Some(pending);
                 queued = Some(id);
             } else {
                 started = Some(pending);
@@ -453,6 +488,26 @@ impl Backend for FakeBackend {
 
     fn set_silence(&self, ms: u32) -> BackendFuture<'_, Result<(), SpeechError>> {
         self.lock().last_silence = Some(ms);
+        Box::pin(ready(Ok(())))
+    }
+
+    fn clear_voice(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
+        self.lock().last_voice = None;
+        Box::pin(ready(Ok(())))
+    }
+
+    fn set_engine(&self, name: &str) -> BackendFuture<'_, Result<(), SpeechError>> {
+        self.lock().last_engine = Some(name.to_owned());
+        Box::pin(ready(Ok(())))
+    }
+
+    fn set_ducking(&self, on: bool) -> BackendFuture<'_, Result<(), SpeechError>> {
+        self.lock().ducking = on;
+        Box::pin(ready(Ok(())))
+    }
+
+    fn set_ignore_silent_switch(&self, on: bool) -> BackendFuture<'_, Result<(), SpeechError>> {
+        self.lock().ignores_silent_switch = on;
         Box::pin(ready(Ok(())))
     }
 }

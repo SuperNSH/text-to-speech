@@ -1,14 +1,13 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::c_void,
-    future::ready,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicU64, Ordering},
-        mpsc,
+        Arc, Mutex, OnceLock, PoisonError,
+        mpsc::{self, RecvTimeoutError},
     },
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 use jni::{
@@ -16,11 +15,17 @@ use jni::{
     objects::{Global, JClass, JObject, JString},
     sys::{jboolean, jint, jlong},
 };
+use tokio::sync::oneshot;
 
+use super::{
+    android_codes::{PlatformId, call_result, init_result, language_result, parse_id, queue_mode},
+    queue::{Delivery, Play, Queue, Step},
+    rate_multiplier,
+};
 use crate::{
     backend::{Backend, BackendFuture, EventSink},
     error::{ErrorKind, SpeechError},
-    options::{Engine, UtteranceEvent, UtteranceEventKind, UtteranceId, Voice},
+    options::{Engine, UtteranceEventKind, UtteranceId, Voice},
 };
 
 #[rustfmt::skip]
@@ -93,91 +98,13 @@ const BRIDGE_DEX: &[u8] = &[
     0x80, 0x03, 0x00, 0x00,
 ];
 
-const QUEUE_ADD: jint = 0;
-const QUEUE_FLUSH: jint = 1;
-const LANG_MISSING_DATA: jint = -1;
-const LANG_NOT_SUPPORTED: jint = -2;
 const KEY_PARAM_VOLUME: &str = "volume";
 const KEY_FEATURE_NOT_INSTALLED: &str = "notInstalled";
-const ENGINE_TIMEOUT: Duration = Duration::from_secs(5);
+const AUDIO_SERVICE: &str = "audio";
+const AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK: jint = 3;
+const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(120);
-
-fn queue_mode(interrupt: bool) -> jint {
-    if interrupt { QUEUE_FLUSH } else { QUEUE_ADD }
-}
-
-fn speech_rate(rate: f32) -> f32 {
-    rate * 2.0
-}
-
-fn language_result(code: jint) -> Result<(), SpeechError> {
-    match code {
-        LANG_MISSING_DATA => Err(SpeechError::new(ErrorKind::LanguageMissingData)),
-        LANG_NOT_SUPPORTED => Err(SpeechError::new(ErrorKind::LanguageNotSupported)),
-        code if code >= 0 => Ok(()),
-        code => Err(SpeechError::new(ErrorKind::Backend).with_status(i64::from(code))),
-    }
-}
-
-fn init_result(status: jint) -> Result<(), SpeechError> {
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(SpeechError::new(ErrorKind::EngineMissing))
-    }
-}
-
-fn call_result(rv: jint) -> Result<(), SpeechError> {
-    if rv == 0 {
-        Ok(())
-    } else {
-        Err(SpeechError::new(ErrorKind::Backend).with_status(i64::from(rv)))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Utterance {
-    Speak(UtteranceId),
-    Synthesis(UtteranceId),
-    Silence,
-}
-
-fn progress(start: jint, end: jint) -> UtteranceEventKind {
-    UtteranceEventKind::Progress {
-        location: u64::try_from(start).unwrap_or(0),
-        length: u64::try_from(end.saturating_sub(start)).unwrap_or(0),
-    }
-}
-
-fn can_start_now(initialized: Option<&Result<(), SpeechError>>, has_tts: bool) -> bool {
-    initialized.is_some_and(|result| result.is_ok()) && has_tts
-}
-
-fn max_length(rv: jint) -> Option<usize> {
-    usize::try_from(rv).ok()
-}
-
-fn speak_id(id: UtteranceId) -> String {
-    id.to_string()
-}
-
-fn synth_id(id: UtteranceId) -> String {
-    format!("synth:{id}")
-}
-
-fn silence_id(id: UtteranceId) -> String {
-    format!("silence:{id}")
-}
-
-fn parse_utterance(id: &str) -> Option<Utterance> {
-    if let Some(id) = id.strip_prefix("synth:") {
-        return id.parse().ok().map(Utterance::Synthesis);
-    }
-    if id.starts_with("silence:") {
-        return Some(Utterance::Silence);
-    }
-    id.parse().ok().map(Utterance::Speak)
-}
+const HEARTBEAT: Duration = Duration::from_secs(2);
 
 impl From<jni::errors::Error> for SpeechError {
     fn from(_: jni::errors::Error) -> Self {
@@ -185,50 +112,67 @@ impl From<jni::errors::Error> for SpeechError {
     }
 }
 
-struct Queued {
-    id: UtteranceId,
+type Job = Box<dyn FnOnce(&mut Worker) + Send>;
+type Audio = oneshot::Sender<Result<Vec<u8>, SpeechError>>;
+
+enum Message {
+    Job(Job),
+    Callback(Callback),
+}
+
+enum Callback {
+    Start(PlatformId),
+    Range(PlatformId, u64, u64),
+    Done(PlatformId),
+    Stopped(PlatformId),
+    Failed(PlatformId),
+}
+
+struct Tts {
+    context: Global<JObject<'static>>,
+    tts: Global<JObject<'static>>,
+}
+
+struct Synthesis {
     text: String,
-    interrupt: bool,
+    path: String,
+    attempt: u32,
+    deadline: Instant,
+    answer: Audio,
 }
 
 #[derive(Default)]
-struct EngineState {
-    initialized: Option<Result<(), SpeechError>>,
-    context: Option<Arc<Global<JObject<'static>>>>,
-    tts: Option<Arc<Global<JObject<'static>>>>,
-    sinks: HashMap<UtteranceId, EventSink>,
-    queued: Vec<Queued>,
-    syntheses: HashMap<UtteranceId, mpsc::Sender<Result<(), SpeechError>>>,
+struct Settings {
+    engine: Option<String>,
     language: Option<String>,
     voice: Option<String>,
     rate: Option<f32>,
     pitch: Option<f32>,
     volume: Option<f32>,
     silence_ms: u32,
+    ducking: bool,
 }
 
-struct AndroidEngine {
+struct Worker {
     vm: JavaVM,
-    state: Mutex<EngineState>,
-    ready: Condvar,
+    tts: Option<Arc<Tts>>,
+    queue: Queue,
+    settings: Settings,
+    syntheses: HashMap<u64, Synthesis>,
+    next_synthesis: u64,
+    focus: Option<Global<JObject<'static>>>,
+    events: mpsc::Sender<Delivery>,
 }
 
 static BRIDGE: OnceLock<Global<JClass<'static>>> = OnceLock::new();
-static NEXT_UTTERANCE_ID: AtomicU64 = AtomicU64::new(1);
-static ENGINE: Mutex<Option<Arc<AndroidEngine>>> = Mutex::new(None);
-static CONSTRUCTING: Mutex<()> = Mutex::new(());
-static PROBING: Mutex<()> = Mutex::new(());
-
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn active() -> Option<Arc<AndroidEngine>> {
-    locked(&ENGINE).clone()
-}
+static INBOX: OnceLock<mpsc::Sender<Message>> = OnceLock::new();
+static STARTING: Mutex<()> = Mutex::new(());
+static PENDING_INIT: Mutex<Option<(Global<JObject<'static>>, mpsc::SyncSender<jint>)>> =
+    Mutex::new(None);
 
 fn vm_and_context() -> Result<(JavaVM, *mut c_void), SpeechError> {
-    let _probe = locked(&PROBING);
+    static PROBING: Mutex<()> = Mutex::new(());
+    let _probe = PROBING.lock().unwrap_or_else(PoisonError::into_inner);
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let probe = catch_unwind(AssertUnwindSafe(ndk_context::android_context));
@@ -240,6 +184,440 @@ fn vm_and_context() -> Result<(JavaVM, *mut c_void), SpeechError> {
     }
     // SAFETY: the runtime that published ndk-context owns the VM for the process's lifetime.
     Ok((unsafe { JavaVM::from_raw(vm.cast()) }, context))
+}
+
+fn backend_error() -> SpeechError {
+    SpeechError::new(ErrorKind::Backend)
+}
+
+fn inbox() -> Result<&'static mpsc::Sender<Message>, SpeechError> {
+    if let Some(inbox) = INBOX.get() {
+        return Ok(inbox);
+    }
+    let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(inbox) = INBOX.get() {
+        return Ok(inbox);
+    }
+    let (vm, _) = vm_and_context()?;
+    let (events, deliveries) = mpsc::channel::<Delivery>();
+    thread::Builder::new()
+        .name("nsh-tts-events".to_owned())
+        .spawn(move || deliveries.into_iter().for_each(Delivery::send))
+        .map_err(|_| backend_error())?;
+    let (sender, receiver) = mpsc::channel();
+    let worker = Worker {
+        vm,
+        tts: None,
+        queue: Queue::new(),
+        settings: Settings::default(),
+        syntheses: HashMap::new(),
+        next_synthesis: 1,
+        focus: None,
+        events,
+    };
+    thread::Builder::new()
+        .name("nsh-tts".to_owned())
+        .spawn(move || worker.run(&receiver))
+        .map_err(|_| backend_error())?;
+    Ok(INBOX.get_or_init(|| sender))
+}
+
+fn submit<T: Send + 'static>(
+    job: impl FnOnce(&mut Worker, oneshot::Sender<Result<T, SpeechError>>) + Send + 'static,
+) -> BackendFuture<'static, Result<T, SpeechError>> {
+    let (answer, answered) = oneshot::channel();
+    let sent = inbox().and_then(|inbox| {
+        inbox
+            .send(Message::Job(Box::new(move |worker| job(worker, answer))))
+            .map_err(|_| backend_error())
+    });
+    Box::pin(async move {
+        sent?;
+        answered.await.unwrap_or_else(|_| Err(backend_error()))
+    })
+}
+
+fn call<T: Send + 'static>(
+    job: impl FnOnce(&mut Worker) -> Result<T, SpeechError> + Send + 'static,
+) -> BackendFuture<'static, Result<T, SpeechError>> {
+    submit(move |worker, answer| {
+        let _ = answer.send(job(worker));
+    })
+}
+
+impl Worker {
+    fn run(mut self, inbox: &mpsc::Receiver<Message>) {
+        let mut beat = Instant::now();
+        loop {
+            let busy = self.queue.is_speaking() || !self.syntheses.is_empty();
+            let message = if busy {
+                inbox.recv_timeout(beat.saturating_duration_since(Instant::now()))
+            } else {
+                let message = inbox.recv().map_err(|_| RecvTimeoutError::Disconnected);
+                beat = Instant::now() + HEARTBEAT;
+                message
+            };
+            match message {
+                Ok(Message::Job(job)) => {
+                    let _ = catch_unwind(AssertUnwindSafe(|| job(&mut self)));
+                }
+                Ok(Message::Callback(callback)) => self.hear(callback),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            if Instant::now() >= beat {
+                self.beat();
+                beat = Instant::now() + HEARTBEAT;
+            }
+        }
+    }
+
+    fn with_env<T>(
+        &self,
+        work: impl FnOnce(&mut Env<'_>) -> Result<T, SpeechError>,
+    ) -> Result<T, SpeechError> {
+        self.vm.attach_current_thread(|env| {
+            let answer = work(env);
+            if env.exception_check() {
+                env.exception_clear();
+            }
+            answer
+        })
+    }
+
+    fn ready(&mut self) -> Result<Arc<Tts>, SpeechError> {
+        if let Some(tts) = &self.tts {
+            return Ok(Arc::clone(tts));
+        }
+        let (_, context) = vm_and_context()?;
+        let engine = self.settings.engine.clone();
+        let (sender, initialized) = mpsc::sync_channel(1);
+        let built = self.with_env(|env| construct(env, context, engine.as_deref(), sender));
+        let status = built.map(|tts| match initialized.recv_timeout(INIT_TIMEOUT) {
+            Ok(status) => (tts, init_result(status)),
+            Err(_) => (tts, Err(backend_error())),
+        });
+        PENDING_INIT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let (tts, initialized) = status?;
+        if let Err(error) = initialized {
+            let _ = self.with_env(|env| shutdown(env, &tts));
+            return Err(error);
+        }
+        let tts = Arc::new(tts);
+        self.tts = Some(Arc::clone(&tts));
+        self.restore(&tts);
+        Ok(tts)
+    }
+
+    fn restore(&self, tts: &Tts) {
+        let settings = &self.settings;
+        let _ = self.with_env(|env| {
+            let tts = tts.tts.as_obj();
+            if let Some(language) = settings.language.as_deref() {
+                let _ = apply_language(env, tts, language);
+            }
+            if let Some(voice) = settings.voice.as_deref() {
+                let _ = apply_voice(env, tts, voice);
+            }
+            if let Some(rate) = settings.rate {
+                let _ = apply_rate(env, tts, rate);
+            }
+            if let Some(pitch) = settings.pitch {
+                let _ = apply_pitch(env, tts, pitch);
+            }
+            Ok(())
+        });
+    }
+
+    fn disconnect(&mut self) {
+        if let Some(tts) = self.tts.take() {
+            let _ = self.with_env(|env| shutdown(env, &tts));
+        }
+        for (_, synthesis) in self.syntheses.drain() {
+            let _ = std::fs::remove_file(&synthesis.path);
+            let _ = synthesis.answer.send(Err(backend_error()));
+        }
+    }
+
+    fn apply(&mut self, steps: Vec<Step>) -> Vec<(UtteranceId, SpeechError)> {
+        let mut failures = Vec::new();
+        let mut flushed = false;
+        let mut steps = VecDeque::from(steps);
+        while let Some(step) = steps.pop_front() {
+            match step {
+                Step::Emit(delivery) => {
+                    if let UtteranceEventKind::Error(error) = &delivery.kind {
+                        failures.push((delivery.id, error.clone()));
+                    }
+                    let _ = self.events.send(delivery);
+                }
+                Step::Play(play) => {
+                    flushed |= play.replaces;
+                    if let Err(error) = self.play(&play) {
+                        self.disconnect();
+                        let kind = UtteranceEventKind::Error(error);
+                        steps.extend(self.queue.ended(play.ticket, kind));
+                    }
+                }
+                Step::Halt => {
+                    flushed = true;
+                    if self.halt().is_err() {
+                        self.disconnect();
+                    }
+                }
+            }
+        }
+        if flushed {
+            self.resubmit_syntheses();
+        }
+        self.update_focus();
+        failures
+    }
+
+    fn play(&mut self, play: &Play) -> Result<(), SpeechError> {
+        let tts = self.ready()?;
+        let Settings {
+            silence_ms, volume, ..
+        } = self.settings;
+        self.with_env(|env| {
+            let tts = tts.tts.as_obj();
+            let mut mode = queue_mode(play.replaces);
+            if play.lead && silence_ms > 0 {
+                silence(env, tts, silence_ms, mode)?;
+                mode = queue_mode(false);
+            }
+            let id = PlatformId::Speech(play.ticket).to_string();
+            speak(env, tts, &play.text, mode, volume, &id)
+        })
+    }
+
+    fn halt(&mut self) -> Result<(), SpeechError> {
+        let Some(tts) = self.tts.clone() else {
+            return Ok(());
+        };
+        self.with_env(|env| {
+            let code = env
+                .call_method(tts.tts.as_obj(), jni_str!("stop"), jni_sig!("()I"), &[])?
+                .i()?;
+            call_result(code)
+        })
+    }
+
+    fn engine_speaking(&self) -> bool {
+        let Some(tts) = self.tts.clone() else {
+            return false;
+        };
+        self.with_env(|env| {
+            Ok(env
+                .call_method(
+                    tts.tts.as_obj(),
+                    jni_str!("isSpeaking"),
+                    jni_sig!("()Z"),
+                    &[],
+                )?
+                .z()?)
+        })
+        .unwrap_or(false)
+    }
+
+    fn beat(&mut self) {
+        if self.queue.is_audible() {
+            let speaking = self.engine_speaking();
+            let steps = self.queue.heartbeat(speaking);
+            if !steps.is_empty() {
+                self.disconnect();
+                self.apply(steps);
+            }
+        }
+        let now = Instant::now();
+        let expired: Vec<u64> = self
+            .syntheses
+            .iter()
+            .filter(|(_, synthesis)| synthesis.deadline <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            self.end_synthesis(id, Err(backend_error()));
+        }
+    }
+
+    fn hear(&mut self, callback: Callback) {
+        let steps = match callback {
+            Callback::Start(PlatformId::Speech(ticket)) => self.queue.started(ticket),
+            Callback::Range(PlatformId::Speech(ticket), start, end) => {
+                self.queue.range(ticket, start, end)
+            }
+            Callback::Done(PlatformId::Speech(ticket)) => {
+                self.queue.ended(ticket, UtteranceEventKind::Finish)
+            }
+            Callback::Stopped(PlatformId::Speech(ticket)) => {
+                self.queue.ended(ticket, UtteranceEventKind::Cancel)
+            }
+            Callback::Failed(PlatformId::Speech(ticket)) => {
+                let error = SpeechError::new(ErrorKind::SynthesisFailed);
+                self.queue.ended(ticket, UtteranceEventKind::Error(error))
+            }
+            Callback::Done(PlatformId::Synthesis { id, attempt }) => {
+                return self.finish_synthesis(id, attempt, Ok(()));
+            }
+            Callback::Stopped(PlatformId::Synthesis { id, attempt }) => {
+                let error = SpeechError::new(ErrorKind::Cancelled);
+                return self.finish_synthesis(id, attempt, Err(error));
+            }
+            Callback::Failed(PlatformId::Synthesis { id, attempt }) => {
+                let error = SpeechError::new(ErrorKind::SynthesisFailed);
+                return self.finish_synthesis(id, attempt, Err(error));
+            }
+            _ => return,
+        };
+        self.apply(steps);
+    }
+
+    fn start_synthesis(&mut self, text: String, answer: Audio) {
+        let id = self.next_synthesis;
+        self.next_synthesis += 1;
+        let path = self
+            .ready()
+            .and_then(|tts| self.with_env(|env| cache_path(env, tts.context.as_obj(), id)));
+        let path = match path {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = answer.send(Err(error));
+                return;
+            }
+        };
+        let synthesis = Synthesis {
+            text,
+            path,
+            attempt: 0,
+            deadline: Instant::now() + SYNTHESIS_TIMEOUT,
+            answer,
+        };
+        self.syntheses.insert(id, synthesis);
+        self.submit_synthesis(id);
+    }
+
+    fn submit_synthesis(&mut self, id: u64) {
+        let volume = self.settings.volume;
+        let submitted = self.ready().and_then(|tts| {
+            let Some(synthesis) = self.syntheses.get(&id) else {
+                return Ok(());
+            };
+            let platform_id = PlatformId::Synthesis {
+                id,
+                attempt: synthesis.attempt,
+            }
+            .to_string();
+            self.with_env(|env| {
+                synthesize_to_file(
+                    env,
+                    tts.tts.as_obj(),
+                    &synthesis.text,
+                    &synthesis.path,
+                    volume,
+                    &platform_id,
+                )
+            })
+        });
+        if let Err(error) = submitted {
+            self.end_synthesis(id, Err(error));
+        }
+    }
+
+    fn resubmit_syntheses(&mut self) {
+        let mut ids: Vec<u64> = self.syntheses.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            if let Some(synthesis) = self.syntheses.get_mut(&id) {
+                synthesis.attempt += 1;
+                self.submit_synthesis(id);
+            }
+        }
+    }
+
+    fn finish_synthesis(&mut self, id: u64, attempt: u32, result: Result<(), SpeechError>) {
+        if self
+            .syntheses
+            .get(&id)
+            .is_some_and(|synthesis| synthesis.attempt == attempt)
+        {
+            self.end_synthesis(id, result);
+        }
+    }
+
+    fn end_synthesis(&mut self, id: u64, result: Result<(), SpeechError>) {
+        let Some(synthesis) = self.syntheses.remove(&id) else {
+            return;
+        };
+        let audio = result.and_then(|()| {
+            std::fs::read(&synthesis.path).map_err(|_| SpeechError::new(ErrorKind::SynthesisFailed))
+        });
+        let _ = std::fs::remove_file(&synthesis.path);
+        let _ = synthesis.answer.send(audio);
+    }
+
+    fn stop(&mut self) {
+        let steps = self.queue.stop();
+        let ids: Vec<u64> = self.syntheses.keys().copied().collect();
+        for id in ids {
+            self.end_synthesis(id, Err(SpeechError::new(ErrorKind::Cancelled)));
+        }
+        self.apply(steps);
+    }
+
+    fn update_focus(&mut self) {
+        let wanted = self.settings.ducking && self.queue.is_audible();
+        if wanted && self.focus.is_none() {
+            let context = self.tts.clone();
+            self.focus = context.and_then(|tts| {
+                self.with_env(|env| request_focus(env, tts.context.as_obj()))
+                    .ok()
+                    .flatten()
+            });
+        } else if !wanted && let Some(request) = self.focus.take() {
+            let context = self.tts.clone();
+            if let Some(tts) = context {
+                let _ =
+                    self.with_env(|env| abandon_focus(env, tts.context.as_obj(), request.as_obj()));
+            }
+        }
+    }
+
+    fn set_engine(&mut self, name: &str) -> Result<(), SpeechError> {
+        let tts = self.ready()?;
+        let engines = self.with_env(|env| engines_of(env, tts.tts.as_obj()))?;
+        let Some(engine) = engines.iter().find(|engine| engine.name == name) else {
+            return Err(SpeechError::new(ErrorKind::EngineMissing));
+        };
+        let in_use = match &self.settings.engine {
+            Some(current) => current == name,
+            None => engine.default,
+        };
+        if in_use {
+            return Ok(());
+        }
+        self.stop();
+        self.disconnect();
+        let previous = self.settings.engine.replace(name.to_owned());
+        let voice = self.settings.voice.take();
+        if let Err(error) = self.ready() {
+            self.settings.engine = previous;
+            self.settings.voice = voice;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn with_tts<T>(
+        &mut self,
+        work: impl FnOnce(&mut Env<'_>, &JObject<'_>) -> Result<T, SpeechError>,
+    ) -> Result<T, SpeechError> {
+        let tts = self.ready()?;
+        self.with_env(|env| work(env, tts.tts.as_obj()))
+    }
 }
 
 fn bridge(
@@ -281,9 +659,11 @@ fn bridge(
 
 fn construct(
     env: &mut Env<'_>,
-    engine: &Arc<AndroidEngine>,
     context_raw: *mut c_void,
-) -> Result<(), SpeechError> {
+    engine: Option<&str>,
+    initialized: mpsc::SyncSender<jint>,
+) -> Result<Tts, SpeechError> {
+    // SAFETY: ndk-context holds a global reference to the application context.
     let context = unsafe { JObject::from_raw(env, context_raw.cast()) };
     let app = env
         .call_method(
@@ -300,12 +680,32 @@ fn construct(
     };
     let class = bridge(env, context.as_obj())?;
     let listener = env.new_object(class, jni_sig!("()V"), &[])?;
-    let tts = env.new_object(
-        jni_str!("android/speech/tts/TextToSpeech"),
-        jni_sig!("(Landroid/content/Context;Landroid/speech/tts/TextToSpeech$OnInitListener;)V"),
-        &[context.as_obj().into(), (&listener).into()],
-    )?;
-    let rv = env
+    let pending = env.new_global_ref(&listener)?;
+    *PENDING_INIT.lock().unwrap_or_else(PoisonError::into_inner) = Some((pending, initialized));
+    let tts = match engine {
+        None => env.new_object(
+            jni_str!("android/speech/tts/TextToSpeech"),
+            jni_sig!(
+                "(Landroid/content/Context;Landroid/speech/tts/TextToSpeech$OnInitListener;)V"
+            ),
+            &[context.as_obj().into(), (&listener).into()],
+        )?,
+        Some(engine) => {
+            let engine = env.new_string(engine)?;
+            env.new_object(
+                jni_str!("android/speech/tts/TextToSpeech"),
+                jni_sig!(
+                    "(Landroid/content/Context;Landroid/speech/tts/TextToSpeech$OnInitListener;Ljava/lang/String;)V"
+                ),
+                &[
+                    context.as_obj().into(),
+                    (&listener).into(),
+                    (&engine).into(),
+                ],
+            )?
+        }
+    };
+    let code = env
         .call_method(
             &tts,
             jni_str!("setOnUtteranceProgressListener"),
@@ -313,154 +713,14 @@ fn construct(
             &[(&listener).into()],
         )?
         .i()?;
-    call_result(rv)?;
+    call_result(code)?;
     let tts = env.new_global_ref(&tts)?;
-    let mut state = locked(&engine.state);
-    state.context = Some(Arc::new(context));
-    state.tts = Some(Arc::new(tts));
+    Ok(Tts { context, tts })
+}
+
+fn shutdown(env: &mut Env<'_>, tts: &Tts) -> Result<(), SpeechError> {
+    env.call_method(tts.tts.as_obj(), jni_str!("shutdown"), jni_sig!("()V"), &[])?;
     Ok(())
-}
-
-fn fail_all(engine: &Arc<AndroidEngine>, error: SpeechError) {
-    let (sinks, syntheses) = {
-        let mut state = locked(&engine.state);
-        state.queued.clear();
-        (
-            std::mem::take(&mut state.sinks),
-            std::mem::take(&mut state.syntheses),
-        )
-    };
-    for (id, sink) in sinks {
-        sink(UtteranceEvent {
-            utterance_id: id,
-            kind: UtteranceEventKind::Error(error.clone()),
-        });
-    }
-    for (_, done) in syntheses {
-        let _ = done.send(Err(error.clone()));
-    }
-}
-
-fn ensure() -> Result<Arc<AndroidEngine>, SpeechError> {
-    if let Some(engine) = active() {
-        return Ok(engine);
-    }
-    let _construction = locked(&CONSTRUCTING);
-    if let Some(engine) = active() {
-        return Ok(engine);
-    }
-    let (vm, context_raw) = vm_and_context()?;
-    let engine = Arc::new(AndroidEngine {
-        vm,
-        state: Mutex::new(EngineState::default()),
-        ready: Condvar::new(),
-    });
-    *locked(&ENGINE) = Some(Arc::clone(&engine));
-    let built = engine
-        .vm
-        .attach_current_thread(|env| construct(env, &engine, context_raw));
-    let built = built.and_then(|()| replay(&engine));
-    if let Err(error) = built {
-        {
-            let mut state = locked(&engine.state);
-            state.initialized = Some(Err(error.clone()));
-            engine.ready.notify_all();
-        }
-        {
-            let mut slot = locked(&ENGINE);
-            if slot
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &engine))
-            {
-                *slot = None;
-            }
-        }
-        drop(_construction);
-        fail_all(&engine, error.clone());
-        return Err(error);
-    }
-    Ok(engine)
-}
-
-fn wait_ready(engine: &Arc<AndroidEngine>) -> Result<(), SpeechError> {
-    let mut state = locked(&engine.state);
-    if state.initialized.is_none() {
-        let (guard, _) = engine
-            .ready
-            .wait_timeout_while(state, ENGINE_TIMEOUT, |state| state.initialized.is_none())
-            .unwrap_or_else(PoisonError::into_inner);
-        state = guard;
-    }
-    state
-        .initialized
-        .clone()
-        .unwrap_or_else(|| Err(SpeechError::new(ErrorKind::Backend)))
-}
-
-fn fire(engine: &Arc<AndroidEngine>, id: UtteranceId, kind: UtteranceEventKind) {
-    let sink = locked(&engine.state).sinks.remove(&id);
-    if let Some(sink) = sink {
-        sink(UtteranceEvent {
-            utterance_id: id,
-            kind,
-        });
-    }
-}
-
-fn complete(engine: &Arc<AndroidEngine>, id: UtteranceId, result: Result<(), SpeechError>) {
-    let done = locked(&engine.state).syntheses.remove(&id);
-    if let Some(done) = done {
-        let _ = done.send(result);
-    }
-}
-
-fn replay(engine: &Arc<AndroidEngine>) -> Result<(), SpeechError> {
-    let (initialized, tts) = {
-        let state = locked(&engine.state);
-        (state.initialized.clone(), state.tts.clone())
-    };
-    let (Some(tts), Some(Ok(()))) = (tts, initialized) else {
-        return Ok(());
-    };
-    engine
-        .vm
-        .attach_current_thread(|env| -> Result<(), SpeechError> {
-            let (language, voice, rate, pitch, queued) = {
-                let mut state = locked(&engine.state);
-                (
-                    state.language.clone(),
-                    state.voice.clone(),
-                    state.rate,
-                    state.pitch,
-                    std::mem::take(&mut state.queued),
-                )
-            };
-            if let Some(language) = language.as_deref() {
-                let _ = apply_language(env, tts.as_obj(), language);
-            }
-            if let Some(voice) = voice.as_deref() {
-                let _ = apply_voice(env, tts.as_obj(), voice);
-            }
-            if let Some(rate) = rate {
-                let _ = apply_rate(env, tts.as_obj(), rate);
-            }
-            if let Some(pitch) = pitch {
-                let _ = apply_pitch(env, tts.as_obj(), pitch);
-            }
-            for utterance in queued {
-                if let Err(error) = speak_utterance(
-                    env,
-                    engine,
-                    tts.as_obj(),
-                    utterance.id,
-                    &utterance.text,
-                    utterance.interrupt,
-                ) {
-                    fire(engine, utterance.id, UtteranceEventKind::Error(error));
-                }
-            }
-            Ok(())
-        })
 }
 
 fn volume_bundle<'local>(
@@ -481,52 +741,162 @@ fn volume_bundle<'local>(
     Ok(Some(bundle))
 }
 
-fn speak_utterance(
+fn silence(env: &mut Env<'_>, tts: &JObject<'_>, ms: u32, mode: jint) -> Result<(), SpeechError> {
+    let id = env.new_string(PlatformId::Silence.to_string())?;
+    let code = env
+        .call_method(
+            tts,
+            jni_str!("playSilentUtterance"),
+            jni_sig!("(JILjava/lang/String;)I"),
+            &[jlong::from(ms).into(), mode.into(), (&id).into()],
+        )?
+        .i()?;
+    call_result(code)
+}
+
+fn speak(
     env: &mut Env<'_>,
-    engine: &Arc<AndroidEngine>,
     tts: &JObject<'_>,
-    id: UtteranceId,
     text: &str,
-    interrupt: bool,
+    mode: jint,
+    volume: Option<f32>,
+    id: &str,
 ) -> Result<(), SpeechError> {
-    let mode = queue_mode(interrupt);
-    let (silence_ms, volume) = {
-        let state = locked(&engine.state);
-        (state.silence_ms, state.volume)
-    };
-    if silence_ms > 0 {
-        let silence = env.new_string(silence_id(id))?;
-        let rv = env
-            .call_method(
-                tts,
-                jni_str!("playSilentUtterance"),
-                jni_sig!("(JILjava/lang/String;)I"),
-                &[
-                    jlong::from(silence_ms).into(),
-                    mode.into(),
-                    (&silence).into(),
-                ],
-            )?
-            .i()?;
-        call_result(rv)?;
-    }
     let text = env.new_string(text)?;
-    let utterance = env.new_string(speak_id(id))?;
+    let id = env.new_string(id)?;
     let bundle = volume_bundle(env, volume)?;
     let null = JObject::null();
     let bundle = match &bundle {
         Some(bundle) => bundle.into(),
         None => (&null).into(),
     };
-    let rv = env
+    let code = env
         .call_method(
             tts,
             jni_str!("speak"),
             jni_sig!("(Ljava/lang/CharSequence;ILandroid/os/Bundle;Ljava/lang/String;)I"),
-            &[(&text).into(), mode.into(), bundle, (&utterance).into()],
+            &[(&text).into(), mode.into(), bundle, (&id).into()],
         )?
         .i()?;
-    call_result(rv)
+    call_result(code)
+}
+
+fn cache_path(env: &mut Env<'_>, context: &JObject<'_>, id: u64) -> Result<String, SpeechError> {
+    let dir = env
+        .call_method(
+            context,
+            jni_str!("getCacheDir"),
+            jni_sig!("()Ljava/io/File;"),
+            &[],
+        )?
+        .l()?;
+    let dir = env
+        .call_method(
+            &dir,
+            jni_str!("getAbsolutePath"),
+            jni_sig!("()Ljava/lang/String;"),
+            &[],
+        )?
+        .l()?;
+    let dir = env.cast_local::<JString>(dir)?.try_to_string(env)?;
+    Ok(format!("{dir}/nsh-tts-synthesis-{id}.wav"))
+}
+
+fn synthesize_to_file(
+    env: &mut Env<'_>,
+    tts: &JObject<'_>,
+    text: &str,
+    path: &str,
+    volume: Option<f32>,
+    id: &str,
+) -> Result<(), SpeechError> {
+    let bundle = volume_bundle(env, volume)?;
+    let text = env.new_string(text)?;
+    let path = env.new_string(path)?;
+    let file = env.new_object(
+        jni_str!("java/io/File"),
+        jni_sig!("(Ljava/lang/String;)V"),
+        &[(&path).into()],
+    )?;
+    let id = env.new_string(id)?;
+    let null = JObject::null();
+    let bundle = match &bundle {
+        Some(bundle) => bundle.into(),
+        None => (&null).into(),
+    };
+    let code = env
+        .call_method(
+            tts,
+            jni_str!("synthesizeToFile"),
+            jni_sig!(
+                "(Ljava/lang/CharSequence;Landroid/os/Bundle;Ljava/io/File;Ljava/lang/String;)I"
+            ),
+            &[(&text).into(), bundle, (&file).into(), (&id).into()],
+        )?
+        .i()?;
+    call_result(code)
+}
+
+fn audio_manager<'local>(
+    env: &mut Env<'local>,
+    context: &JObject<'_>,
+) -> Result<JObject<'local>, SpeechError> {
+    let name = env.new_string(AUDIO_SERVICE)?;
+    Ok(env
+        .call_method(
+            context,
+            jni_str!("getSystemService"),
+            jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+            &[(&name).into()],
+        )?
+        .l()?)
+}
+
+fn request_focus(
+    env: &mut Env<'_>,
+    context: &JObject<'_>,
+) -> Result<Option<Global<JObject<'static>>>, SpeechError> {
+    let manager = audio_manager(env, context)?;
+    let builder = env.new_object(
+        jni_str!("android/media/AudioFocusRequest$Builder"),
+        jni_sig!("(I)V"),
+        &[AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK.into()],
+    )?;
+    let request = env
+        .call_method(
+            &builder,
+            jni_str!("build"),
+            jni_sig!("()Landroid/media/AudioFocusRequest;"),
+            &[],
+        )?
+        .l()?;
+    let granted = env
+        .call_method(
+            &manager,
+            jni_str!("requestAudioFocus"),
+            jni_sig!("(Landroid/media/AudioFocusRequest;)I"),
+            &[(&request).into()],
+        )?
+        .i()?;
+    if granted == 0 {
+        return Ok(None);
+    }
+    Ok(Some(env.new_global_ref(&request)?))
+}
+
+fn abandon_focus(
+    env: &mut Env<'_>,
+    context: &JObject<'_>,
+    request: &JObject<'_>,
+) -> Result<(), SpeechError> {
+    let manager = audio_manager(env, context)?;
+    env.call_method(
+        &manager,
+        jni_str!("abandonAudioFocusRequest"),
+        jni_sig!("(Landroid/media/AudioFocusRequest;)I"),
+        &[request.into()],
+    )?;
+    Ok(())
 }
 
 fn voice_of(env: &mut Env<'_>, voice: &JObject<'_>) -> Result<Voice, SpeechError> {
@@ -709,15 +1079,15 @@ fn apply_voice(env: &mut Env<'_>, tts: &JObject<'_>, id: &str) -> Result<(), Spe
 }
 
 fn apply_rate(env: &mut Env<'_>, tts: &JObject<'_>, rate: f32) -> Result<(), SpeechError> {
-    let rv = env
+    let code = env
         .call_method(
             tts,
             jni_str!("setSpeechRate"),
             jni_sig!("(F)I"),
-            &[speech_rate(rate).into()],
+            &[rate_multiplier(rate).into()],
         )?
         .i()?;
-    call_result(rv)
+    call_result(code)
 }
 
 fn apply_pitch(env: &mut Env<'_>, tts: &JObject<'_>, pitch: f32) -> Result<(), SpeechError> {
@@ -727,36 +1097,102 @@ fn apply_pitch(env: &mut Env<'_>, tts: &JObject<'_>, pitch: f32) -> Result<(), S
     call_result(rv)
 }
 
-fn on_init(_env: &mut Env, _this: JObject, status: jint) -> jni::errors::Result<()> {
-    let Some(engine) = active() else {
+fn restore_default_voice(env: &mut Env<'_>, tts: &JObject<'_>) -> Result<(), SpeechError> {
+    let voice = env
+        .call_method(
+            tts,
+            jni_str!("getDefaultVoice"),
+            jni_sig!("()Landroid/speech/tts/Voice;"),
+            &[],
+        )?
+        .l()?;
+    if voice.is_null() {
         return Ok(());
-    };
-    let result = init_result(status);
-    {
-        let mut state = locked(&engine.state);
-        state.initialized = Some(result.clone());
-        engine.ready.notify_all();
     }
-    match result {
-        Ok(()) => {
-            if let Err(error) = replay(&engine) {
-                fail_all(&engine, error);
-            }
-            Ok(())
-        }
-        Err(error) => {
-            fail_all(&engine, error);
-            Ok(())
-        }
+    let code = env
+        .call_method(
+            tts,
+            jni_str!("setVoice"),
+            jni_sig!("(Landroid/speech/tts/Voice;)I"),
+            &[(&voice).into()],
+        )?
+        .i()?;
+    call_result(code)
+}
+
+fn engines_of(env: &mut Env<'_>, tts: &JObject<'_>) -> Result<Vec<Engine>, SpeechError> {
+    let default = env
+        .call_method(
+            tts,
+            jni_str!("getDefaultEngine"),
+            jni_sig!("()Ljava/lang/String;"),
+            &[],
+        )?
+        .l()?;
+    let default = if default.is_null() {
+        None
+    } else {
+        Some(env.cast_local::<JString>(default)?.try_to_string(env)?)
+    };
+    let list = env
+        .call_method(
+            tts,
+            jni_str!("getEngines"),
+            jni_sig!("()Ljava/util/List;"),
+            &[],
+        )?
+        .l()?;
+    let mut engines = Vec::new();
+    for_each_element(env, &list, |env, info| {
+        let name = env
+            .get_field(&info, jni_str!("name"), jni_sig!("Ljava/lang/String;"))?
+            .l()?;
+        let name = if name.is_null() {
+            return Ok(());
+        } else {
+            env.cast_local::<JString>(name)?.try_to_string(env)?
+        };
+        let label = env
+            .get_field(&info, jni_str!("label"), jni_sig!("Ljava/lang/String;"))?
+            .l()?;
+        let label = if label.is_null() {
+            String::new()
+        } else {
+            env.cast_local::<JString>(label)?.try_to_string(env)?
+        };
+        engines.push(Engine {
+            default: default.as_deref() == Some(name.as_str()),
+            label,
+            name,
+        });
+        Ok(())
+    })?;
+    Ok(engines)
+}
+
+fn post(callback: Callback) {
+    if let Some(inbox) = INBOX.get() {
+        let _ = inbox.send(Message::Callback(callback));
     }
 }
 
+fn utterance(env: &mut Env, id: &JString) -> jni::errors::Result<Option<PlatformId>> {
+    Ok(parse_id(&id.try_to_string(env)?))
+}
+
+fn on_init(env: &mut Env, this: JObject, status: jint) -> jni::errors::Result<()> {
+    let pending = PENDING_INIT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((listener, initialized)) = pending.as_ref()
+        && env.is_same_object(&this, listener.as_obj())?
+    {
+        let _ = initialized.try_send(status);
+    }
+    Ok(())
+}
+
 fn on_start(env: &mut Env, _this: JObject, utterance_id: JString) -> jni::errors::Result<()> {
-    let Some(engine) = active() else {
-        return Ok(());
-    };
-    if let Some(Utterance::Speak(id)) = parse_utterance(&utterance_id.try_to_string(env)?) {
-        fire(&engine, id, UtteranceEventKind::Start);
+    if let Some(id) = utterance(env, &utterance_id)? {
+        post(Callback::Start(id));
     }
     Ok(())
 }
@@ -769,11 +1205,10 @@ fn on_range_start(
     end: jint,
     _frame: jint,
 ) -> jni::errors::Result<()> {
-    let Some(engine) = active() else {
-        return Ok(());
-    };
-    if let Some(Utterance::Speak(id)) = parse_utterance(&utterance_id.try_to_string(env)?) {
-        fire(&engine, id, progress(start, end));
+    if let Some(id) = utterance(env, &utterance_id)? {
+        let start = u64::try_from(start).unwrap_or(0);
+        let end = u64::try_from(end).unwrap_or(0);
+        post(Callback::Range(id, start, end));
     }
     Ok(())
 }
@@ -784,40 +1219,22 @@ fn on_stop(
     utterance_id: JString,
     _interrupted: jboolean,
 ) -> jni::errors::Result<()> {
-    let Some(engine) = active() else {
-        return Ok(());
-    };
-    match parse_utterance(&utterance_id.try_to_string(env)?) {
-        Some(Utterance::Speak(id)) => fire(&engine, id, UtteranceEventKind::Cancel),
-        Some(Utterance::Synthesis(id)) => {
-            complete(&engine, id, Err(SpeechError::new(ErrorKind::Cancelled)));
-        }
-        Some(Utterance::Silence) | None => {}
+    if let Some(id) = utterance(env, &utterance_id)? {
+        post(Callback::Stopped(id));
     }
     Ok(())
 }
 
 fn on_done(env: &mut Env, _this: JObject, utterance_id: JString) -> jni::errors::Result<()> {
-    let Some(engine) = active() else {
-        return Ok(());
-    };
-    match parse_utterance(&utterance_id.try_to_string(env)?) {
-        Some(Utterance::Speak(id)) => fire(&engine, id, UtteranceEventKind::Finish),
-        Some(Utterance::Synthesis(id)) => complete(&engine, id, Ok(())),
-        Some(Utterance::Silence) | None => {}
+    if let Some(id) = utterance(env, &utterance_id)? {
+        post(Callback::Done(id));
     }
     Ok(())
 }
 
 fn on_error(env: &mut Env, _this: JObject, utterance_id: JString) -> jni::errors::Result<()> {
-    let Some(engine) = active() else {
-        return Ok(());
-    };
-    let error = SpeechError::new(ErrorKind::SynthesisFailed);
-    match parse_utterance(&utterance_id.try_to_string(env)?) {
-        Some(Utterance::Speak(id)) => fire(&engine, id, UtteranceEventKind::Error(error)),
-        Some(Utterance::Synthesis(id)) => complete(&engine, id, Err(error)),
-        Some(Utterance::Silence) | None => {}
+    if let Some(id) = utterance(env, &utterance_id)? {
+        post(Callback::Failed(id));
     }
     Ok(())
 }
@@ -836,12 +1253,12 @@ pub(crate) struct NativeBackend;
 
 impl Backend for NativeBackend {
     fn init(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
-        let result = ensure().and_then(|engine| wait_ready(&engine));
-        Box::pin(ready(result))
+        call(|worker| worker.ready().map(|_| ()))
     }
 
     fn is_available(&self) -> BackendFuture<'_, Result<bool, SpeechError>> {
-        Box::pin(ready(Ok(vm_and_context().is_ok())))
+        let answer = call(|worker| Ok(worker.ready().is_ok()));
+        Box::pin(async move { Ok(answer.await.unwrap_or(false)) })
     }
 
     fn speak(
@@ -850,487 +1267,163 @@ impl Backend for NativeBackend {
         interrupt: bool,
         on_event: EventSink,
     ) -> BackendFuture<'_, Result<Option<u64>, SpeechError>> {
-        let result = (|| {
-            let engine = ensure()?;
-            let id = NEXT_UTTERANCE_ID.fetch_add(1, Ordering::Relaxed);
-            let tts = {
-                let mut state = locked(&engine.state);
-                if let Some(Err(error)) = &state.initialized {
-                    return Err(error.clone());
-                }
-                state.sinks.insert(id, on_event);
-                let ready = can_start_now(state.initialized.as_ref(), state.tts.is_some());
-                if ready && let Some(tts) = state.tts.clone() {
-                    tts
-                } else {
-                    let cleared = if interrupt {
-                        std::mem::take(&mut state.queued)
-                    } else {
-                        Vec::new()
-                    };
-                    state.queued.push(Queued {
-                        id,
-                        text: text.to_owned(),
-                        interrupt,
-                    });
-                    drop(state);
-                    for dropped in cleared {
-                        fire(&engine, dropped.id, UtteranceEventKind::Cancel);
-                    }
-                    return Ok(Some(id));
-                }
-            };
-            let spoken = engine.vm.attach_current_thread(|env| {
-                speak_utterance(env, &engine, tts.as_obj(), id, text, interrupt)
-            });
-            match spoken {
-                Ok(()) => Ok(Some(id)),
-                Err(error) => {
-                    fire(&engine, id, UtteranceEventKind::Error(error.clone()));
-                    Err(error)
-                }
+        static NEXT_UTTERANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_UTTERANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let text = text.to_owned();
+        call(move |worker| {
+            worker.ready()?;
+            let steps = worker.queue.speak(id, text, on_event, interrupt);
+            let failed = worker.apply(steps);
+            match failed.into_iter().find(|(failed, _)| *failed == id) {
+                Some((_, error)) => Err(error),
+                None => Ok(Some(id)),
             }
-        })();
-        Box::pin(ready(result))
+        })
     }
 
     fn stop(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
-        let result = (|| {
-            let engine = ensure()?;
-            let (sinks, syntheses) = {
-                let mut state = locked(&engine.state);
-                state.queued.clear();
-                (
-                    std::mem::take(&mut state.sinks),
-                    std::mem::take(&mut state.syntheses),
-                )
-            };
-            for (id, sink) in sinks {
-                sink(UtteranceEvent {
-                    utterance_id: id,
-                    kind: UtteranceEventKind::Cancel,
-                });
-            }
-            for (_, done) in syntheses {
-                let _ = done.send(Err(SpeechError::new(ErrorKind::Cancelled)));
-            }
-            let tts = locked(&engine.state).tts.clone();
-            let Some(tts) = tts else { return Ok(()) };
-            engine
-                .vm
-                .attach_current_thread(|env| -> Result<(), SpeechError> {
-                    let rv = env
-                        .call_method(tts.as_obj(), jni_str!("stop"), jni_sig!("()I"), &[])?
-                        .i()?;
-                    call_result(rv)
-                })
-        })();
-        Box::pin(ready(result))
+        call(|worker| {
+            worker.stop();
+            Ok(())
+        })
     }
 
     fn pause(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
-        Box::pin(ready(Err(SpeechError::new(ErrorKind::Backend))))
+        call(|worker| {
+            let steps = worker.queue.pause()?;
+            worker.apply(steps);
+            Ok(())
+        })
     }
 
     fn resume(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
-        Box::pin(ready(Err(SpeechError::new(ErrorKind::Backend))))
+        call(|worker| {
+            let steps = worker.queue.resume()?;
+            worker.apply(steps);
+            Ok(())
+        })
     }
 
     fn is_speaking(&self) -> BackendFuture<'_, Result<bool, SpeechError>> {
-        let result = (|| {
-            let engine = ensure()?;
-            let tts = locked(&engine.state).tts.clone();
-            let Some(tts) = tts else { return Ok(false) };
-            engine.vm.attach_current_thread(|env| {
-                Ok(env
-                    .call_method(tts.as_obj(), jni_str!("isSpeaking"), jni_sig!("()Z"), &[])?
-                    .z()?)
-            })
-        })();
-        Box::pin(ready(result))
+        call(|worker| Ok(worker.queue.is_speaking()))
     }
 
     fn synthesize(&self, text: &str) -> BackendFuture<'_, Result<Vec<u8>, SpeechError>> {
-        let result = (|| {
-            let engine = ensure()?;
-            wait_ready(&engine)?;
-            let id = NEXT_UTTERANCE_ID.fetch_add(1, Ordering::Relaxed);
-            let (tts, context, volume) = {
-                let state = locked(&engine.state);
-                (state.tts.clone(), state.context.clone(), state.volume)
-            };
-            let (Some(tts), Some(context)) = (tts, context) else {
-                return Err(SpeechError::new(ErrorKind::NotAvailable));
-            };
-            let path = engine
-                .vm
-                .attach_current_thread(|env| -> Result<String, SpeechError> {
-                    let dir = env
-                        .call_method(
-                            context.as_obj(),
-                            jni_str!("getCacheDir"),
-                            jni_sig!("()Ljava/io/File;"),
-                            &[],
-                        )?
-                        .l()?;
-                    let dir = env
-                        .call_method(
-                            &dir,
-                            jni_str!("getAbsolutePath"),
-                            jni_sig!("()Ljava/lang/String;"),
-                            &[],
-                        )?
-                        .l()?;
-                    let dir = env.cast_local::<JString>(dir)?.try_to_string(env)?;
-                    Ok(format!("{dir}/nsh-tts-synthesis-{id}.wav"))
-                })?;
-            let (done, completion) = mpsc::channel();
-            locked(&engine.state).syntheses.insert(id, done);
-            let started = engine
-                .vm
-                .attach_current_thread(|env| -> Result<(), SpeechError> {
-                    let bundle = volume_bundle(env, volume)?;
-                    let text = env.new_string(text)?;
-                    let path = env.new_string(&path)?;
-                    let file = env.new_object(
-                        jni_str!("java/io/File"),
-                        jni_sig!("(Ljava/lang/String;)V"),
-                        &[(&path).into()],
-                    )?;
-                    let utterance = env.new_string(synth_id(id))?;
-                    let null = JObject::null();
-                    let bundle = match &bundle {
-                        Some(bundle) => bundle.into(),
-                        None => (&null).into(),
-                    };
-                    let rv = env
-                        .call_method(
-                            tts.as_obj(),
-                            jni_str!("synthesizeToFile"),
-                            jni_sig!(
-                                "(Ljava/lang/CharSequence;Landroid/os/Bundle;Ljava/io/File;Ljava/lang/String;)I"
-                            ),
-                            &[(&text).into(), bundle, (&file).into(), (&utterance).into()],
-                        )?
-                        .i()?;
-                    call_result(rv)
-                });
-            let answer = match started {
-                Ok(()) => match completion.recv_timeout(SYNTHESIS_TIMEOUT) {
-                    Ok(Ok(())) => std::fs::read(&path)
-                        .map_err(|_| SpeechError::new(ErrorKind::SynthesisFailed)),
-                    Ok(Err(error)) => Err(error),
-                    Err(_) => Err(SpeechError::new(ErrorKind::Backend)),
-                },
-                Err(error) => Err(error),
-            };
-            if answer.is_err() {
-                locked(&engine.state).syntheses.remove(&id);
-            }
-            let _ = std::fs::remove_file(&path);
-            answer
-        })();
-        Box::pin(ready(result))
+        let text = text.to_owned();
+        submit(move |worker, answer| worker.start_synthesis(text, answer))
     }
 
     fn voices(&self) -> BackendFuture<'_, Result<Vec<Voice>, SpeechError>> {
-        let result = (|| {
-            let engine = ensure()?;
-            let tts = locked(&engine.state).tts.clone();
-            let Some(tts) = tts else {
-                return Ok(Vec::new());
-            };
-            engine
-                .vm
-                .attach_current_thread(|env| voices_of(env, tts.as_obj()))
-        })();
-        Box::pin(ready(result))
+        call(|worker| worker.with_tts(voices_of))
     }
 
     fn engines(&self) -> BackendFuture<'_, Result<Vec<Engine>, SpeechError>> {
-        let result = (|| {
-            let engine = ensure()?;
-            let tts = locked(&engine.state).tts.clone();
-            let Some(tts) = tts else {
-                return Ok(Vec::new());
-            };
-            engine
-                .vm
-                .attach_current_thread(|env| -> Result<Vec<Engine>, SpeechError> {
-                    let default = env
-                        .call_method(
-                            tts.as_obj(),
-                            jni_str!("getDefaultEngine"),
-                            jni_sig!("()Ljava/lang/String;"),
-                            &[],
-                        )?
-                        .l()?;
-                    let default = if default.is_null() {
-                        None
-                    } else {
-                        Some(env.cast_local::<JString>(default)?.try_to_string(env)?)
-                    };
-                    let list = env
-                        .call_method(
-                            tts.as_obj(),
-                            jni_str!("getEngines"),
-                            jni_sig!("()Ljava/util/List;"),
-                            &[],
-                        )?
-                        .l()?;
-                    let mut engines = Vec::new();
-                    for_each_element(env, &list, |env, info| {
-                        let name = env
-                            .get_field(&info, jni_str!("name"), jni_sig!("Ljava/lang/String;"))?
-                            .l()?;
-                        let name = if name.is_null() {
-                            return Ok(());
-                        } else {
-                            env.cast_local::<JString>(name)?.try_to_string(env)?
-                        };
-                        let label = env
-                            .get_field(&info, jni_str!("label"), jni_sig!("Ljava/lang/String;"))?
-                            .l()?;
-                        let label = if label.is_null() {
-                            String::new()
-                        } else {
-                            env.cast_local::<JString>(label)?.try_to_string(env)?
-                        };
-                        engines.push(Engine {
-                            default: default.as_deref() == Some(name.as_str()),
-                            label,
-                            name,
-                        });
-                        Ok(())
-                    })?;
-                    Ok(engines)
-                })
-        })();
-        Box::pin(ready(result))
+        call(|worker| worker.with_tts(engines_of))
     }
 
     fn languages(&self) -> BackendFuture<'_, Result<Vec<String>, SpeechError>> {
-        let result = (|| {
-            let engine = ensure()?;
-            let tts = locked(&engine.state).tts.clone();
-            let Some(tts) = tts else {
-                return Ok(Vec::new());
-            };
-            engine
-                .vm
-                .attach_current_thread(|env| -> Result<Vec<String>, SpeechError> {
-                    let mut languages = Vec::new();
-                    for voice in voices_of(env, tts.as_obj())? {
-                        if !languages.contains(&voice.language) {
-                            languages.push(voice.language);
-                        }
-                    }
-                    Ok(languages)
-                })
-        })();
-        Box::pin(ready(result))
+        call(|worker| {
+            let mut languages = Vec::new();
+            for voice in worker.with_tts(voices_of)? {
+                if !languages.contains(&voice.language) {
+                    languages.push(voice.language);
+                }
+            }
+            Ok(languages)
+        })
     }
 
     fn max_speech_input_length(&self) -> BackendFuture<'_, Result<Option<usize>, SpeechError>> {
-        let result = (|| {
-            let engine = ensure()?;
-            engine
-                .vm
-                .attach_current_thread(|env| -> Result<Option<usize>, SpeechError> {
-                    let rv = env
-                        .call_static_method(
-                            jni_str!("android/speech/tts/TextToSpeech"),
-                            jni_str!("getMaxSpeechInputLength"),
-                            jni_sig!("()I"),
-                            &[],
-                        )?
-                        .i()?;
-                    Ok(max_length(rv))
-                })
-        })();
-        Box::pin(ready(result))
+        call(|worker| {
+            worker.with_env(|env| {
+                let length = env
+                    .call_static_method(
+                        jni_str!("android/speech/tts/TextToSpeech"),
+                        jni_str!("getMaxSpeechInputLength"),
+                        jni_sig!("()I"),
+                        &[],
+                    )?
+                    .i()?;
+                Ok(usize::try_from(length).ok())
+            })
+        })
     }
 
     fn set_language(&self, tag: &str) -> BackendFuture<'_, Result<(), SpeechError>> {
-        let result = (|| {
-            let engine = ensure()?;
-            let tts = locked(&engine.state).tts.clone();
-            let Some(tts) = tts else {
-                locked(&engine.state).language = Some(tag.to_owned());
-                return Ok(());
-            };
-            let applied = engine
-                .vm
-                .attach_current_thread(|env| apply_language(env, tts.as_obj(), tag));
-            if applied.is_ok() {
-                locked(&engine.state).language = Some(tag.to_owned());
-            }
-            applied
-        })();
-        Box::pin(ready(result))
+        let tag = tag.to_owned();
+        call(move |worker| {
+            worker.with_tts(|env, tts| apply_language(env, tts, &tag))?;
+            worker.settings.language = Some(tag);
+            worker.settings.voice = None;
+            Ok(())
+        })
     }
 
     fn set_voice(&self, id: &str) -> BackendFuture<'_, Result<(), SpeechError>> {
-        let result = (|| {
-            let engine = ensure()?;
-            let tts = locked(&engine.state).tts.clone();
-            let Some(tts) = tts else {
-                locked(&engine.state).voice = Some(id.to_owned());
-                return Ok(());
-            };
-            let applied = engine
-                .vm
-                .attach_current_thread(|env| apply_voice(env, tts.as_obj(), id));
-            if applied.is_ok() {
-                locked(&engine.state).voice = Some(id.to_owned());
-            }
-            applied
-        })();
-        Box::pin(ready(result))
+        let id = id.to_owned();
+        call(move |worker| {
+            worker.with_tts(|env, tts| apply_voice(env, tts, &id))?;
+            worker.settings.voice = Some(id);
+            Ok(())
+        })
+    }
+
+    fn clear_voice(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
+        call(|worker| {
+            let language = worker.settings.language.clone();
+            worker.with_tts(|env, tts| match language.as_deref() {
+                Some(language) => apply_language(env, tts, language),
+                None => restore_default_voice(env, tts),
+            })?;
+            worker.settings.voice = None;
+            Ok(())
+        })
     }
 
     fn set_rate(&self, rate: f32) -> BackendFuture<'_, Result<(), SpeechError>> {
-        let result = (|| {
-            let engine = ensure()?;
-            let tts = locked(&engine.state).tts.clone();
-            let Some(tts) = tts else {
-                locked(&engine.state).rate = Some(rate);
-                return Ok(());
-            };
-            let applied = engine
-                .vm
-                .attach_current_thread(|env| apply_rate(env, tts.as_obj(), rate));
-            if applied.is_ok() {
-                locked(&engine.state).rate = Some(rate);
-            }
-            applied
-        })();
-        Box::pin(ready(result))
+        call(move |worker| {
+            worker.with_tts(|env, tts| apply_rate(env, tts, rate))?;
+            worker.settings.rate = Some(rate);
+            Ok(())
+        })
     }
 
     fn set_pitch(&self, pitch: f32) -> BackendFuture<'_, Result<(), SpeechError>> {
-        let result = (|| {
-            let engine = ensure()?;
-            let tts = locked(&engine.state).tts.clone();
-            let Some(tts) = tts else {
-                locked(&engine.state).pitch = Some(pitch);
-                return Ok(());
-            };
-            let applied = engine
-                .vm
-                .attach_current_thread(|env| apply_pitch(env, tts.as_obj(), pitch));
-            if applied.is_ok() {
-                locked(&engine.state).pitch = Some(pitch);
-            }
-            applied
-        })();
-        Box::pin(ready(result))
+        call(move |worker| {
+            worker.with_tts(|env, tts| apply_pitch(env, tts, pitch))?;
+            worker.settings.pitch = Some(pitch);
+            Ok(())
+        })
     }
 
     fn set_volume(&self, volume: f32) -> BackendFuture<'_, Result<(), SpeechError>> {
-        let result = ensure().map(|engine| locked(&engine.state).volume = Some(volume));
-        Box::pin(ready(result))
+        call(move |worker| {
+            worker.settings.volume = Some(volume);
+            Ok(())
+        })
     }
 
     fn set_silence(&self, ms: u32) -> BackendFuture<'_, Result<(), SpeechError>> {
-        let result = ensure().map(|engine| locked(&engine.state).silence_ms = ms);
-        Box::pin(ready(result))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn queue_mode_flushes_on_interrupt_and_adds_on_queue() {
-        assert_eq!(queue_mode(true), QUEUE_FLUSH);
-        assert_eq!(queue_mode(false), QUEUE_ADD);
+        call(move |worker| {
+            worker.settings.silence_ms = ms;
+            Ok(())
+        })
     }
 
-    #[test]
-    fn speech_rate_doubles_so_half_is_normal() {
-        assert!((speech_rate(0.5) - 1.0).abs() < f32::EPSILON);
-        assert!(speech_rate(0.0).abs() < f32::EPSILON);
-        assert!((speech_rate(1.0) - 2.0).abs() < f32::EPSILON);
+    fn set_engine(&self, name: &str) -> BackendFuture<'_, Result<(), SpeechError>> {
+        let name = name.to_owned();
+        call(move |worker| worker.set_engine(&name))
     }
 
-    #[test]
-    fn language_result_maps_engine_codes() {
-        assert!(language_result(0).is_ok());
-        assert!(language_result(1).is_ok());
-        assert!(language_result(2).is_ok());
-        assert_eq!(
-            language_result(LANG_MISSING_DATA).unwrap_err().kind(),
-            ErrorKind::LanguageMissingData
-        );
-        assert_eq!(
-            language_result(LANG_NOT_SUPPORTED).unwrap_err().kind(),
-            ErrorKind::LanguageNotSupported
-        );
-        let other = language_result(-3).unwrap_err();
-        assert_eq!(other.kind(), ErrorKind::Backend);
-        assert_eq!(other.status(), Some(-3));
+    fn set_ducking(&self, on: bool) -> BackendFuture<'_, Result<(), SpeechError>> {
+        call(move |worker| {
+            worker.settings.ducking = on;
+            worker.update_focus();
+            Ok(())
+        })
     }
 
-    #[test]
-    fn init_result_maps_failure_to_engine_missing() {
-        assert!(init_result(0).is_ok());
-        assert_eq!(
-            init_result(-1).unwrap_err().kind(),
-            ErrorKind::EngineMissing
-        );
-    }
-
-    #[test]
-    fn call_result_carries_the_engine_status() {
-        assert!(call_result(0).is_ok());
-        let error = call_result(-2).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Backend);
-        assert_eq!(error.status(), Some(-2));
-    }
-
-    #[test]
-    fn utterance_ids_round_trip() {
-        assert_eq!(parse_utterance(&speak_id(7)), Some(Utterance::Speak(7)));
-        assert_eq!(parse_utterance(&synth_id(9)), Some(Utterance::Synthesis(9)));
-        assert_eq!(parse_utterance(&silence_id(7)), Some(Utterance::Silence));
-        assert_eq!(parse_utterance("not a number"), None);
-        assert_eq!(parse_utterance(""), None);
-    }
-
-    #[test]
-    fn progress_keeps_range_and_clamps_negative() {
-        assert_eq!(
-            progress(4, 10),
-            UtteranceEventKind::Progress {
-                location: 4,
-                length: 6
-            }
-        );
-        assert_eq!(
-            progress(-1, 5),
-            UtteranceEventKind::Progress {
-                location: 0,
-                length: 6
-            }
-        );
-    }
-
-    #[test]
-    fn max_length_reports_none_for_a_negative_answer() {
-        assert_eq!(max_length(4000), Some(4000));
-        assert_eq!(max_length(0), Some(0));
-        assert_eq!(max_length(-1), None);
-        assert_eq!(max_length(jint::MIN), None);
-    }
-
-    #[test]
-    fn speak_starts_only_once_on_init_succeeded_and_object_stored() {
-        assert!(!can_start_now(None, true));
-        assert!(!can_start_now(Some(&Ok(())), false));
-        assert!(can_start_now(Some(&Ok(())), true));
-        let failed = Err(SpeechError::new(ErrorKind::EngineMissing));
-        assert!(!can_start_now(Some(&failed), true));
+    fn set_ignore_silent_switch(&self, _on: bool) -> BackendFuture<'_, Result<(), SpeechError>> {
+        call(|_| Ok(()))
     }
 }

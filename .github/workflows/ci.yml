@@ -27,6 +27,7 @@ env:
   KACHE_CACHE_EXECUTABLES: "0"
   NSH_VERSION: v0.11.1
   LINUX_PACKAGES: dbus dbus-user-session libgtk-4-dev libwebkitgtk-6.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev clang llvm
+  SPEECH_PACKAGES: speech-dispatcher speech-dispatcher-espeak-ng pulseaudio pulseaudio-utils
 
 jobs:
   format:
@@ -45,7 +46,7 @@ jobs:
   rust:
     name: rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -59,7 +60,25 @@ jobs:
           targets: ${{ runner.os == 'macOS' && 'aarch64-apple-ios,aarch64-apple-ios-sim' || '' }}
       - name: Install Linux packages
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES $SPEECH_PACKAGES
+      - name: Start a silent audio server and speech-dispatcher
+        if: runner.os == 'Linux'
+        run: |
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg"
+          mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=silent
+          pactl set-default-sink silent
+          speech-dispatcher --spawn
+          timeout 60 spd-say --wait "speech dispatcher is running"
+          spd-say --list-output-modules
+      - name: Install NSH
+        if: runner.os == 'macOS'
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       # why: kache saves even when a job fails, and GitHub never replaces a saved cache, so it starts after installs.
       - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
         with:
@@ -73,7 +92,24 @@ jobs:
           pr-comment: false
       - run: cargo clippy -p nsh-text-to-speech --all-targets --all-features -- -D warnings
       - name: Test
+        timeout-minutes: 30
         run: cargo test -p nsh-text-to-speech --all-features --no-fail-fast
+      - name: Test against the system's speech engine
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        env:
+          NSH_TTS_REAL: "1"
+        run: cargo test -p nsh-text-to-speech --test platform --no-fail-fast -- --nocapture --test-threads=1
+      - name: Start speech-dispatcher from the library
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        timeout-minutes: 10
+        env:
+          NSH_TTS_REAL: "1"
+        run: |
+          pkill speech-dispatcher || true
+          pkill sd_ || true
+          rm -rf "$XDG_RUNTIME_DIR/speech-dispatcher"
+          cargo test -p nsh-text-to-speech --test platform -- --exact --nocapture voices_and_languages_are_listed_without_a_second_init
       - name: The Rust example, checked and tested
         working-directory: examples/rust-app
         run: |
@@ -81,8 +117,21 @@ jobs:
           cargo test
       # why: free Macs are scarce, so iOS shares this job instead of waiting for two more.
       - name: Check for iOS
-        if: runner.os == 'macOS'
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: cargo clippy -p nsh-text-to-speech --target aarch64-apple-ios --target aarch64-apple-ios-sim --all-targets --all-features -- -D warnings
+      - name: Test in an iOS simulator
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        timeout-minutes: 45
+        env:
+          CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER: xcrun simctl spawn booted
+        run: |
+          udid=$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name | startswith("iPhone"))] | last | .udid')
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid"
+          cargo test -p nsh-text-to-speech --target aarch64-apple-ios-sim --lib
+          # why: AVSpeechSynthesizer answers on the main run loop, which an app runs and a libtest binary does not.
+          cd tests/device
+          nsh test --target ios --device "$udid" device.test.tsx
 
   package:
     runs-on: ubuntu-latest
@@ -144,6 +193,78 @@ jobs:
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
       - run: cargo clippy -p nsh-text-to-speech --target ${{ matrix.target }} --all-targets --all-features -- -D warnings
 
+  web:
+    name: test (web, headless Chrome)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2
+        with:
+          tool: wasm-bindgen@0.2.129
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
+        with:
+          version: v2.5.1
+          cache-dir: ${{ runner.temp }}/kache
+          manifest-key: test-web
+          cache-key-prefix: kache-test-web
+          max-size: 2GiB
+          save-cache: ${{ github.ref == 'refs/heads/master' }}
+          pr-comment: false
+      - name: Test in the browser
+        timeout-minutes: 20
+        run: |
+          export CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver"
+          export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner
+          cargo test -p nsh-text-to-speech --target wasm32-unknown-unknown --lib
+
+  android:
+    name: test (android ${{ matrix.api-level }} emulator)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [29, 35]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+          targets: x86_64-linux-android
+      - name: Install NSH
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029
+        with:
+          version: v2.5.1
+          cache-dir: ${{ runner.temp }}/kache
+          manifest-key: test-android
+          cache-key-prefix: kache-test-android
+          max-size: 2GiB
+          save-cache: ${{ github.ref == 'refs/heads/master' }}
+          pr-comment: false
+      - name: Let the runner use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Speak on the emulator
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: ${{ matrix.api-level }}
+          arch: x86_64
+          target: google_apis
+          emulator-boot-timeout: 900
+          disable-animations: true
+          script: scripts/device-test.sh
+
   typescript:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -184,11 +305,14 @@ jobs:
         run: |
           nsh check
           nsh test
+      - name: Check the device test app
+        working-directory: tests/device
+        run: nsh check
 
   demo:
     name: demo (${{ matrix.name }})
     if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || inputs.demo
-    needs: [format, rust, typescript]
+    needs: [format, rust, typescript, web, android]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -267,7 +391,7 @@ jobs:
   demo-macos:
     name: demo (${{ matrix.name }})
     if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || inputs.demo
-    needs: [format, rust, typescript]
+    needs: [format, rust, typescript, web, android]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -281,7 +405,7 @@ jobs:
 
   publish:
     name: publish the latest build
-    needs: [format, rust, package, cross-check, typescript, demo]
+    needs: [format, rust, package, cross-check, typescript, web, android, demo]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -337,7 +461,7 @@ jobs:
 
   pages:
     name: deploy the web demo to Pages
-    needs: [format, rust, package, cross-check, typescript, demo]
+    needs: [format, rust, package, cross-check, typescript, web, android, demo]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 15

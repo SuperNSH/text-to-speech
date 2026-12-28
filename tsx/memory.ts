@@ -13,6 +13,7 @@ export interface MemorySpeechConfig {
   synthesizeError?: SpeechErrorCode;
   wav?: Uint8Array;
   maxSpeechInputLength?: number;
+  silent?: boolean;
 }
 
 export interface MemorySpeech extends SpeechBackend {
@@ -30,6 +31,9 @@ export interface MemorySpeech extends SpeechBackend {
   lastPitch(): number | undefined;
   lastVolume(): number | undefined;
   lastSilence(): number | undefined;
+  lastEngine(): string | undefined;
+  ducking(): boolean;
+  ignoresSilentSwitch(): boolean;
   setVoices(voices: Voice[]): void;
 }
 
@@ -70,6 +74,9 @@ export function memoryBackend(config: MemorySpeechConfig = {}): MemorySpeech {
   let lastPitch: number | undefined;
   let lastVolume: number | undefined;
   let lastSilence: number | undefined;
+  let lastEngine: string | undefined;
+  let ducking = false;
+  let ignoresSilentSwitch = false;
 
   const fire = (entry: Queued, kind: UtteranceEvent["kind"]) => entry.onEvent({ utteranceId: entry.id, kind });
   const start = (entry: Queued) => fire(entry, { type: "start" });
@@ -97,7 +104,7 @@ export function memoryBackend(config: MemorySpeechConfig = {}): MemorySpeech {
         queue.push(entry);
       } else {
         current = entry;
-        start(entry);
+        if (!config.silent) start(entry);
       }
       return Promise.resolve(entry.id);
     },
@@ -119,6 +126,7 @@ export function memoryBackend(config: MemorySpeechConfig = {}): MemorySpeech {
     },
     isSpeaking: () => Promise.resolve(current !== null),
     synthesize: (_text) => {
+      if (config.silent) return new Promise<Uint8Array>(() => {});
       if (config.synthesizeError !== undefined) return Promise.reject(new SpeechError(config.synthesizeError));
       return Promise.resolve(config.wav !== undefined ? new Uint8Array(config.wav) : wavHeader());
     },
@@ -155,6 +163,22 @@ export function memoryBackend(config: MemorySpeechConfig = {}): MemorySpeech {
       lastSilence = ms;
       return Promise.resolve();
     },
+    clearVoice: () => {
+      lastVoice = undefined;
+      return Promise.resolve();
+    },
+    setEngine: (name) => {
+      lastEngine = name;
+      return Promise.resolve();
+    },
+    setDucking: (on) => {
+      ducking = on;
+      return Promise.resolve();
+    },
+    setIgnoreSilentSwitch: (on) => {
+      ignoresSilentSwitch = on;
+      return Promise.resolve();
+    },
     finishUtterance: () => {
       if (current === null) return false;
       fire(current, { type: "finish" });
@@ -183,6 +207,9 @@ export function memoryBackend(config: MemorySpeechConfig = {}): MemorySpeech {
     lastPitch: () => lastPitch,
     lastVolume: () => lastVolume,
     lastSilence: () => lastSilence,
+    lastEngine: () => lastEngine,
+    ducking: () => ducking,
+    ignoresSilentSwitch: () => ignoresSilentSwitch,
     setVoices: (voices_) => {
       voices = [...voices_];
     },

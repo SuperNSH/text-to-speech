@@ -1,7 +1,13 @@
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(target_os = "android", test))]
+mod android_codes;
 #[cfg(target_vendor = "apple")]
 mod apple;
+#[cfg(any(target_vendor = "apple", test))]
+mod line;
+#[cfg(any(target_os = "android", target_os = "linux", test))]
+mod queue;
 
 #[cfg(all(test, target_vendor = "apple"))]
 pub(crate) use apple::test_turn;
@@ -21,6 +27,22 @@ mod web;
 mod windows;
 
 use crate::{backend::Backend, error::SpeechError};
+
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "android",
+    target_os = "windows",
+    target_os = "linux",
+    all(target_arch = "wasm32", target_os = "unknown"),
+    test
+))]
+pub(crate) fn rate_multiplier(rate: f32) -> f32 {
+    if rate <= 0.5 {
+        0.5 + rate
+    } else {
+        1.0 + (rate - 0.5) * 4.0
+    }
+}
 
 pub fn platform_backend() -> Result<Box<dyn Backend>, SpeechError> {
     #[cfg(target_vendor = "apple")]
@@ -46,6 +68,15 @@ pub fn platform_backend() -> Result<Box<dyn Backend>, SpeechError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_rate_curve_with_normal_in_the_middle() {
+        assert_eq!(rate_multiplier(0.0), 0.5);
+        assert_eq!(rate_multiplier(0.25), 0.75);
+        assert_eq!(rate_multiplier(0.5), 1.0);
+        assert_eq!(rate_multiplier(0.75), 2.0);
+        assert_eq!(rate_multiplier(1.0), 3.0);
+    }
 
     #[test]
     #[cfg(target_vendor = "apple")]

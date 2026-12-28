@@ -1,8 +1,12 @@
-use std::{future::Future, pin::Pin};
+use std::{
+    future::{Future, ready},
+    pin::Pin,
+};
 
 use crate::{
-    error::SpeechError,
+    error::{ErrorKind, SpeechError},
     options::{Engine, UtteranceEvent, Voice},
+    watch::Device,
 };
 
 pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
@@ -10,6 +14,10 @@ pub type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 pub type EventSink = Box<dyn Fn(UtteranceEvent) + Send>;
 
 pub trait Backend: Send + Sync {
+    fn device(&self) -> Device {
+        Device::default()
+    }
+
     fn init(&self) -> BackendFuture<'_, Result<(), SpeechError>>;
 
     fn is_available(&self) -> BackendFuture<'_, Result<bool, SpeechError>>;
@@ -50,4 +58,28 @@ pub trait Backend: Send + Sync {
     fn set_volume(&self, volume: f32) -> BackendFuture<'_, Result<(), SpeechError>>;
 
     fn set_silence(&self, ms: u32) -> BackendFuture<'_, Result<(), SpeechError>>;
+
+    fn clear_voice(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
+        unsupported()
+    }
+
+    fn set_engine(&self, _name: &str) -> BackendFuture<'_, Result<(), SpeechError>> {
+        done()
+    }
+
+    fn set_ducking(&self, on: bool) -> BackendFuture<'_, Result<(), SpeechError>> {
+        if on { unsupported() } else { done() }
+    }
+
+    fn set_ignore_silent_switch(&self, _on: bool) -> BackendFuture<'_, Result<(), SpeechError>> {
+        done()
+    }
+}
+
+fn done<'a>() -> BackendFuture<'a, Result<(), SpeechError>> {
+    Box::pin(ready(Ok(())))
+}
+
+fn unsupported<'a>() -> BackendFuture<'a, Result<(), SpeechError>> {
+    Box::pin(ready(Err(SpeechError::new(ErrorKind::NotAvailable))))
 }

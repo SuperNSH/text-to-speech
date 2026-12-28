@@ -5,6 +5,27 @@ import { rustBackend } from "./rust";
 
 export interface SpeechOptions {
   backend?: SpeechBackend;
+  startLimitMs?: number;
+  synthesisLimitMs?: number;
+}
+
+const START_LIMIT_MS = 15_000;
+const SYNTHESIS_LIMIT_MS = 150_000;
+
+interface Activity {
+  heard: number;
+  speaking: number;
+}
+
+const activities = new WeakMap<object, Activity>();
+
+function activityOf(device: object): Activity {
+  let activity = activities.get(device);
+  if (activity === undefined) {
+    activity = { heard: 0, speaking: 0 };
+    activities.set(device, activity);
+  }
+  return activity;
 }
 
 function eventName(type: UtteranceKind["type"]): UtteranceEventName {
@@ -22,9 +43,16 @@ export class Speech {
   private paused = false;
   private synthesizing = false;
   private localIds = 0;
+  private silenceMs = 0;
+  private readonly startLimitMs: number;
+  private readonly synthesisLimitMs: number;
+  private readonly activity: Activity;
 
   constructor(options: SpeechOptions = {}) {
     this.backend = options.backend ?? rustBackend();
+    this.startLimitMs = options.startLimitMs ?? START_LIMIT_MS;
+    this.synthesisLimitMs = options.synthesisLimitMs ?? SYNTHESIS_LIMIT_MS;
+    this.activity = activityOf(this.backend.device ?? this.backend);
   }
 
   addEventListener(name: UtteranceEventName, listener: (event: UtteranceEvent) => void): void {
@@ -50,6 +78,14 @@ export class Speech {
     return this.settle(() => this.backend.init());
   }
 
+  async isAvailable(): Promise<boolean> {
+    try {
+      return await this.settle(() => this.backend.isAvailable());
+    } catch {
+      return false;
+    }
+  }
+
   async speak(text: string, interrupt = true): Promise<UtteranceId> {
     if (text.trim() === "") throw speechError("ERR_TTS_INVALID_ARGUMENT");
     const limit = await this.settle(() => this.backend.maxSpeechInputLength());
@@ -57,22 +93,34 @@ export class Speech {
 
     return new Promise<UtteranceId>((resolve, reject) => {
       let settled = false;
-      const done = (id: UtteranceId) => {
-        if (settled) return;
+      let givenUp = false;
+      let speaking = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const settle = (): boolean => {
+        if (settled) return false;
         settled = true;
-        resolve(id);
+        if (timer !== undefined) clearTimeout(timer);
+        return true;
+      };
+      const done = (id: UtteranceId) => {
+        if (settle()) resolve(id);
       };
       const cancelled = () => {
-        if (settled) return;
-        settled = true;
-        reject(speechError("ERR_TTS_CANCELLED"));
+        if (settle()) reject(speechError("ERR_TTS_CANCELLED"));
       };
       const failed = (error: unknown) => {
-        if (settled) return;
-        settled = true;
-        reject(asSpeechError(error));
+        if (settle()) reject(asSpeechError(error));
+      };
+      const mark = (on: boolean) => {
+        if (speaking === on) return;
+        speaking = on;
+        this.activity.speaking += on ? 1 : -1;
       };
       const sink = (event: UtteranceEvent) => {
+        if (givenUp) return;
+        this.activity.heard += 1;
+        if (event.kind.type === "start") mark(true);
+        else if (event.kind.type !== "progress") mark(false);
         this.emit(event);
         if (event.kind.type === "finish") {
           this.paused = false;
@@ -85,6 +133,19 @@ export class Speech {
           failed(event.kind.error);
         }
       };
+      const watch = (id: UtteranceId) => {
+        const heard = this.activity.heard;
+        timer = setTimeout(() => {
+          if (settled) return;
+          if (this.paused || this.activity.speaking > 0 || this.activity.heard !== heard) {
+            watch(id);
+            return;
+          }
+          sink({ utteranceId: id, kind: { type: "error", error: speechError("ERR_TTS_BACKEND") } });
+          givenUp = true;
+          this.backend.stop().catch(() => {});
+        }, this.startLimitMs + this.silenceMs);
+      };
       let started: Promise<UtteranceId | null>;
       try {
         started = this.backend.speak(text, interrupt, sink);
@@ -94,6 +155,7 @@ export class Speech {
       started.then(
         (id) => {
           if (!this.awaitCompletion) done(id ?? this.nextLocalId());
+          else if (!settled) watch(id ?? this.nextLocalId());
         },
         (error: unknown) => failed(error),
       );
@@ -130,7 +192,7 @@ export class Speech {
     if (this.synthesizing) throw speechError("ERR_TTS_BUSY");
     this.synthesizing = true;
     try {
-      return await this.settle(() => this.backend.synthesize(text));
+      return await this.within(this.synthesisLimitMs, this.settle(() => this.backend.synthesize(text)));
     } finally {
       this.synthesizing = false;
     }
@@ -146,6 +208,27 @@ export class Speech {
     const voice = voices.find((candidate) => candidate.id === voiceId);
     if (voice === undefined || !voice.installed) throw speechError("ERR_TTS_VOICE_NOT_FOUND");
     await this.settle(() => this.backend.setVoice(voiceId));
+  }
+
+  async clearVoice(): Promise<void> {
+    if (this.backend.clearVoice === undefined) throw speechError("ERR_TTS_NOT_AVAILABLE");
+    await this.settle(async () => this.backend.clearVoice?.());
+  }
+
+  async setEngine(name: string): Promise<void> {
+    if (name.trim() === "") throw speechError("ERR_TTS_INVALID_ARGUMENT");
+    const engines = await this.settle(() => this.backend.engines());
+    if (!engines.some((engine) => engine.name === name)) throw speechError("ERR_TTS_ENGINE_MISSING");
+    await this.settle(async () => this.backend.setEngine?.(name));
+  }
+
+  async setDucking(on: boolean): Promise<void> {
+    if (this.backend.setDucking === undefined && on) throw speechError("ERR_TTS_NOT_AVAILABLE");
+    await this.settle(async () => this.backend.setDucking?.(on));
+  }
+
+  async setIgnoreSilentSwitch(on: boolean): Promise<void> {
+    await this.settle(async () => this.backend.setIgnoreSilentSwitch?.(on));
   }
 
   async setSpeechRate(rate: number): Promise<void> {
@@ -165,6 +248,7 @@ export class Speech {
 
   async setSilence(ms: number): Promise<void> {
     await this.settle(() => this.backend.setSilence(ms));
+    this.silenceMs = ms;
   }
 
   voices(): Promise<Voice[]> {
@@ -195,6 +279,22 @@ export class Speech {
     } catch (error) {
       throw asSpeechError(error);
     }
+  }
+
+  private within<T>(limitMs: number, call: Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(speechError("ERR_TTS_BACKEND")), limitMs);
+      call.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error: unknown) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
   }
 
   private async quietList<T>(call: () => Promise<T[]>): Promise<T[]> {

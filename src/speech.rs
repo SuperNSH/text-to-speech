@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::{
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    time::Duration,
+};
 
 use tokio::sync::oneshot;
 
@@ -6,6 +9,7 @@ use crate::{
     backend::{Backend, EventSink},
     error::{ErrorKind, SpeechError},
     options::{Engine, UtteranceEvent, UtteranceEventKind, UtteranceId, Voice},
+    watch::{self, Alarm, Audible, Device},
 };
 
 type EventHandler = Arc<dyn Fn(UtteranceEvent) + Send + Sync>;
@@ -15,12 +19,61 @@ struct SpeechState {
     paused: bool,
     synthesizing: bool,
     next_local_id: UtteranceId,
+    start_limit: Duration,
+    synthesis_limit: Duration,
+    silence: Duration,
 }
 
 struct Shared {
     backend: Arc<dyn Backend>,
+    device: Device,
     state: Mutex<SpeechState>,
     handler: Mutex<Option<EventHandler>>,
+}
+
+struct Watched {
+    shared: Arc<Shared>,
+    report: Mutex<Report>,
+}
+
+struct Report {
+    sender: Option<oneshot::Sender<Result<(), SpeechError>>>,
+    audible: Audible,
+    given_up: bool,
+}
+
+impl Watched {
+    fn hear(&self, event: UtteranceEvent, give_up: bool) {
+        let result = terminal(&event.kind);
+        let sender = {
+            let mut report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
+            if report.given_up {
+                return;
+            }
+            report.given_up = give_up;
+            report.audible.hear(&event.kind);
+            result.as_ref().and_then(|_| report.sender.take())
+        };
+        if let Some(result) = result {
+            if let Some(sender) = sender {
+                let _ = sender.send(result);
+            }
+            self.shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .paused = false;
+        }
+        let handler = self
+            .shared
+            .handler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(handler) = handler {
+            handler(event);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -31,22 +84,27 @@ pub struct Speech {
 impl Speech {
     pub fn new() -> Result<Self, SpeechError> {
         let backend = crate::platform::platform_backend()?;
-        Ok(Self::from_arc(Arc::from(backend)))
+        Ok(Self::from_arc(Arc::from(backend), Device::platform()))
     }
 
     pub fn with_backend(backend: Box<dyn Backend>) -> Self {
-        Self::from_arc(Arc::from(backend))
+        let device = backend.device();
+        Self::from_arc(Arc::from(backend), device)
     }
 
-    fn from_arc(backend: Arc<dyn Backend>) -> Self {
+    fn from_arc(backend: Arc<dyn Backend>, device: Device) -> Self {
         Self {
             shared: Arc::new(Shared {
                 backend,
+                device,
                 state: Mutex::new(SpeechState {
                     await_completion: false,
                     paused: false,
                     synthesizing: false,
                     next_local_id: 1,
+                    start_limit: watch::START_LIMIT,
+                    synthesis_limit: watch::SYNTHESIS_LIMIT,
+                    silence: Duration::ZERO,
                 }),
                 handler: Mutex::new(None),
             }),
@@ -68,34 +126,51 @@ impl Speech {
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(handler));
     }
 
-    fn sink(&self, sender: oneshot::Sender<Result<(), SpeechError>>) -> EventSink {
-        let shared = Arc::clone(&self.shared);
-        let sender = Mutex::new(Some(sender));
-        Box::new(move |event| {
-            if let Some(result) = terminal(&event.kind) {
-                let sender = sender.lock().unwrap_or_else(PoisonError::into_inner).take();
-                if let Some(sender) = sender {
-                    let _ = sender.send(result);
-                }
-                shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .paused = false;
+    pub fn set_time_limits(&self, start: Duration, synthesis: Duration) {
+        let mut state = self.lock_state();
+        state.start_limit = start;
+        state.synthesis_limit = synthesis;
+    }
+
+    async fn ended(
+        &self,
+        id: UtteranceId,
+        mut receiver: oneshot::Receiver<Result<(), SpeechError>>,
+        watched: Weak<Watched>,
+    ) -> Result<(), SpeechError> {
+        let lost = || SpeechError::new(ErrorKind::Backend);
+        let limit = loop {
+            let heard = self.shared.device.heard();
+            let limit = {
+                let state = self.lock_state();
+                state.start_limit + state.silence
+            };
+            if let Some(answer) = watch::before(&mut receiver, Alarm::after(limit)?).await {
+                return answer.unwrap_or_else(|_| Err(lost()));
             }
-            let handler = shared
-                .handler
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            if let Some(handler) = handler {
-                handler(event);
+            let paused = self.lock_state().paused;
+            let device = &self.shared.device;
+            if !paused && !device.anyone_speaking() && device.heard() == heard {
+                break limit;
             }
-        })
+        };
+        if let Some(watched) = watched.upgrade() {
+            let event = UtteranceEvent {
+                utterance_id: id,
+                kind: UtteranceEventKind::Error(lost()),
+            };
+            watched.hear(event, true);
+        }
+        let _ = watch::before(self.shared.backend.stop(), Alarm::after(limit)?).await;
+        receiver.try_recv().unwrap_or_else(|_| Err(lost()))
     }
 
     pub async fn init(&self) -> Result<(), SpeechError> {
         self.shared.backend.init().await
+    }
+
+    pub async fn is_available(&self) -> bool {
+        self.shared.backend.is_available().await.unwrap_or(false)
     }
 
     pub async fn speak(&self, text: &str, interrupt: bool) -> Result<UtteranceId, SpeechError> {
@@ -109,12 +184,21 @@ impl Speech {
             .await
             .ok()
             .flatten()
-            && text.chars().count() > max
+            && text.encode_utf16().count() > max
         {
             return Err(SpeechError::new(ErrorKind::InvalidArgument));
         }
         let (sender, receiver) = oneshot::channel();
-        let sink = self.sink(sender);
+        let watched = Arc::new(Watched {
+            shared: Arc::clone(&self.shared),
+            report: Mutex::new(Report {
+                sender: Some(sender),
+                audible: self.shared.device.audible(),
+                given_up: false,
+            }),
+        });
+        let watching = Arc::downgrade(&watched);
+        let sink: EventSink = Box::new(move |event| watched.hear(event, false));
         let started = self.shared.backend.speak(text, interrupt, sink).await?;
         let id = started.unwrap_or_else(|| {
             let mut state = self.lock_state();
@@ -125,10 +209,7 @@ impl Speech {
         if !self.lock_state().await_completion {
             return Ok(id);
         }
-        receiver
-            .await
-            .unwrap_or_else(|_| Err(SpeechError::new(ErrorKind::Backend)))
-            .map(|()| id)
+        self.ended(id, receiver, watching).await.map(|()| id)
     }
 
     pub fn await_speak_completion(&self, wait: bool) {
@@ -176,7 +257,10 @@ impl Speech {
         let _gate = SynthGate {
             shared: Arc::clone(&self.shared),
         };
-        self.shared.backend.synthesize(text).await
+        let limit = self.lock_state().synthesis_limit;
+        watch::before(self.shared.backend.synthesize(text), Alarm::after(limit)?)
+            .await
+            .unwrap_or_else(|| Err(SpeechError::new(ErrorKind::Backend)))
     }
 
     pub async fn set_language(&self, tag: &str) -> Result<(), SpeechError> {
@@ -198,6 +282,35 @@ impl Speech {
             return Err(SpeechError::new(ErrorKind::VoiceNotFound));
         }
         self.shared.backend.set_voice(id).await
+    }
+
+    pub async fn clear_voice(&self) -> Result<(), SpeechError> {
+        self.shared.backend.clear_voice().await
+    }
+
+    pub async fn set_engine(&self, name: &str) -> Result<(), SpeechError> {
+        if name.trim().is_empty() {
+            return Err(SpeechError::new(ErrorKind::InvalidArgument));
+        }
+        let installed = self
+            .shared
+            .backend
+            .engines()
+            .await?
+            .into_iter()
+            .any(|engine| engine.name == name);
+        if !installed {
+            return Err(SpeechError::new(ErrorKind::EngineMissing));
+        }
+        self.shared.backend.set_engine(name).await
+    }
+
+    pub async fn set_ducking(&self, on: bool) -> Result<(), SpeechError> {
+        self.shared.backend.set_ducking(on).await
+    }
+
+    pub async fn set_ignore_silent_switch(&self, on: bool) -> Result<(), SpeechError> {
+        self.shared.backend.set_ignore_silent_switch(on).await
     }
 
     pub async fn set_speech_rate(&self, rate: f32) -> Result<(), SpeechError> {
@@ -222,7 +335,9 @@ impl Speech {
     }
 
     pub async fn set_silence(&self, ms: u32) -> Result<(), SpeechError> {
-        self.shared.backend.set_silence(ms).await
+        self.shared.backend.set_silence(ms).await?;
+        self.lock_state().silence = Duration::from_millis(ms.into());
+        Ok(())
     }
 
     pub async fn voices(&self) -> Vec<Voice> {

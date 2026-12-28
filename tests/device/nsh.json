@@ -1,0 +1,10 @@
+{
+  "name": "Text to speech device test",
+  "id": "dev.supernsh.texttospeech.device",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "App.tsx",
+  "dependencies": {
+    "nsh-text-to-speech": { "path": "../.." }
+  }
+}

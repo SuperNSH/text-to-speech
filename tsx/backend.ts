@@ -1,6 +1,7 @@
 import type { Engine, UtteranceEvent, UtteranceId, Voice } from "./options";
 
 export interface SpeechBackend {
+  readonly device?: object;
   init(): Promise<void>;
   isAvailable(): Promise<boolean>;
   speak(text: string, interrupt: boolean, onEvent: (event: UtteranceEvent) => void): Promise<UtteranceId | null>;
@@ -19,4 +20,8 @@ export interface SpeechBackend {
   setPitch(pitch: number): Promise<void>;
   setVolume(volume: number): Promise<void>;
   setSilence(ms: number): Promise<void>;
+  clearVoice?(): Promise<void>;
+  setEngine?(name: string): Promise<void>;
+  setDucking?(on: boolean): Promise<void>;
+  setIgnoreSilentSwitch?(on: boolean): Promise<void>;
 }

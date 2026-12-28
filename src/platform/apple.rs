@@ -1,15 +1,15 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     future::ready,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::NonNull,
     slice,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-        mpsc::{Receiver, Sender, channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use block2::RcBlock;
@@ -19,12 +19,19 @@ use objc2::{
     runtime::{AnyClass, AnyObject, ProtocolObject},
     sel,
 };
+#[cfg(not(target_os = "macos"))]
+use objc2_avf_audio::{
+    AVAudioSession, AVAudioSessionCategoryOptions, AVAudioSessionCategoryPlayback,
+    AVAudioSessionCategorySoloAmbient, AVAudioSessionSetActiveOptions,
+};
 use objc2_avf_audio::{
     AVSpeechBoundary, AVSpeechSynthesisVoice, AVSpeechSynthesizer, AVSpeechSynthesizerDelegate,
-    AVSpeechUtterance, AVSpeechUtteranceMaximumSpeechRate, AVSpeechUtteranceMinimumSpeechRate,
+    AVSpeechUtterance,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRange, NSString};
 use tokio::sync::oneshot;
+
+use super::{line::Line, rate_multiplier};
 
 use crate::{
     backend::{Backend, BackendFuture, EventSink},
@@ -78,6 +85,19 @@ enum Command {
     },
     SetVoice {
         id: String,
+        reply: Reply<()>,
+    },
+    ClearVoice {
+        reply: Reply<()>,
+    },
+    #[cfg(not(target_os = "macos"))]
+    SetDucking {
+        on: bool,
+        reply: Reply<()>,
+    },
+    #[cfg(not(target_os = "macos"))]
+    SetIgnoreSilentSwitch {
+        on: bool,
         reply: Reply<()>,
     },
     SetRate {
@@ -166,6 +186,7 @@ type Registry = Mutex<HashMap<usize, Active>>;
 struct Active {
     id: u64,
     sink: Arc<Mutex<EventSink>>,
+    settled: bool,
     _utterance: PinnedUtterance,
 }
 
@@ -208,13 +229,76 @@ struct Runtime {
     synth: Retained<AVSpeechSynthesizer>,
     _delegate: Retained<Delegate>,
     params: Parameters,
-    queue: VecDeque<Pending>,
+    queue: Line<Pending>,
     next_id: u64,
     registry: Arc<Registry>,
     synthesizing: bool,
     commands: Sender<Command>,
-    #[cfg(test)]
-    speaking_override: Option<bool>,
+    #[cfg(not(target_os = "macos"))]
+    audio: AudioSession,
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Default)]
+struct AudioSession {
+    ducking: bool,
+    ignore_silent: bool,
+    configured: bool,
+    active: bool,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl AudioSession {
+    fn apply(&mut self) -> Result<(), SpeechError> {
+        let wanted = self.ducking || self.ignore_silent;
+        if !wanted && !self.configured {
+            return Ok(());
+        }
+        // SAFETY: framework constants, present on every target that has an audio session.
+        let category = unsafe {
+            if wanted {
+                AVAudioSessionCategoryPlayback
+            } else {
+                AVAudioSessionCategorySoloAmbient
+            }
+        }
+        .ok_or_else(|| SpeechError::new(ErrorKind::NotAvailable))?;
+        let options = if self.ducking {
+            AVAudioSessionCategoryOptions::DuckOthers
+        } else {
+            AVAudioSessionCategoryOptions::empty()
+        };
+        if !wanted {
+            self.release();
+        }
+        // SAFETY: the shared session is thread-safe and the category is a framework constant.
+        unsafe {
+            AVAudioSession::sharedInstance().setCategory_withOptions_error(category, options)
+        }
+        .map_err(|error| SpeechError::new(ErrorKind::Backend).with_status(error.code() as i64))?;
+        self.configured = wanted;
+        Ok(())
+    }
+
+    fn hold(&mut self) {
+        if self.configured && !self.active {
+            // SAFETY: the shared session is thread-safe.
+            self.active = unsafe { AVAudioSession::sharedInstance().setActive_error(true) }.is_ok();
+        }
+    }
+
+    fn release(&mut self) {
+        if self.active {
+            // SAFETY: the shared session is thread-safe.
+            let _ = unsafe {
+                AVAudioSession::sharedInstance().setActive_withOptions_error(
+                    false,
+                    AVAudioSessionSetActiveOptions::NotifyOthersOnDeactivation,
+                )
+            };
+            self.active = false;
+        }
+    }
 }
 
 #[cfg_attr(test, derive(Debug, PartialEq))]
@@ -236,6 +320,7 @@ enum Chunk {
 const COMMON_FORMAT_FLOAT32: isize = 1;
 const COMMON_FORMAT_INT16: isize = 3;
 
+const SYNTHESIS_START_TIMEOUT: Duration = Duration::from_secs(10);
 const SYNTHESIS_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl NativeBackend {
@@ -370,6 +455,27 @@ impl Backend for NativeBackend {
             reply,
         }))
     }
+
+    fn clear_voice(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
+        Box::pin(NativeBackend::request(|reply| Command::ClearVoice {
+            reply,
+        }))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn set_ducking(&self, on: bool) -> BackendFuture<'_, Result<(), SpeechError>> {
+        Box::pin(NativeBackend::request(move |reply| Command::SetDucking {
+            on,
+            reply,
+        }))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn set_ignore_silent_switch(&self, on: bool) -> BackendFuture<'_, Result<(), SpeechError>> {
+        Box::pin(NativeBackend::request(move |reply| {
+            Command::SetIgnoreSilentSwitch { on, reply }
+        }))
+    }
 }
 
 fn synthesizer_class() -> Option<&'static AnyClass> {
@@ -408,8 +514,17 @@ fn run(
     commands: Sender<Command>,
 ) {
     let mut runtime = Runtime::new(events, registry, commands);
-    for command in inbox {
-        runtime.handle(command);
+    loop {
+        let heard = match runtime.queue.due() {
+            Some(due) => inbox.recv_timeout(due.saturating_duration_since(Instant::now())),
+            None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match heard {
+            Ok(command) => runtime.handle(command),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        runtime.elapse(Instant::now());
     }
 }
 
@@ -429,13 +544,13 @@ impl Runtime {
                 synth,
                 _delegate: delegate,
                 params: Parameters::new(),
-                queue: VecDeque::new(),
+                queue: Line::new(),
                 next_id: 1,
                 registry,
                 synthesizing: false,
                 commands,
-                #[cfg(test)]
-                speaking_override: None,
+                #[cfg(not(target_os = "macos"))]
+                audio: AudioSession::default(),
             }
         }
     }
@@ -453,43 +568,45 @@ impl Runtime {
                 let id = self.next_id;
                 self.next_id += 1;
                 let pending = Pending { id, text, sink };
-                let running = self.speaking();
-                if interrupt && running {
-                    unsafe {
-                        self.synth
-                            .stopSpeakingAtBoundary(AVSpeechBoundary::Immediate)
-                    };
-                    self.queue.push_front(pending);
-                } else if running || !self.queue.is_empty() {
-                    self.queue.push_back(pending);
-                } else {
+                if interrupt {
+                    self.halt();
+                    if let Some(held) = self.queue.cut() {
+                        cancel_sink(&held.sink, held.id);
+                    }
                     self.feed(pending);
+                } else {
+                    let speaking = self.busy();
+                    if let Some(pending) = self.queue.join(pending, speaking) {
+                        self.feed(pending);
+                    }
                 }
                 let _ = reply.send(Ok(id));
             }
             Command::Stop { reply } => {
-                unsafe {
-                    self.synth
-                        .stopSpeakingAtBoundary(AVSpeechBoundary::Immediate)
-                };
-                for pending in std::mem::take(&mut self.queue) {
+                self.halt();
+                for pending in self.queue.drain() {
                     cancel_sink(&pending.sink, pending.id);
                 }
+                self.rest();
                 let _ = reply.send(Ok(()));
             }
             Command::Pause { reply } => {
-                let paused = unsafe {
-                    self.synth
-                        .pauseSpeakingAtBoundary(AVSpeechBoundary::Immediate)
-                };
+                // SAFETY: the synthesizer is paused on the thread that owns it.
+                let paused = self.queue.pause()
+                    || unsafe {
+                        self.synth
+                            .pauseSpeakingAtBoundary(AVSpeechBoundary::Immediate)
+                    };
                 let _ = reply.send(pause_answer(paused));
             }
             Command::Resume { reply } => {
-                let resumed = unsafe { self.synth.continueSpeaking() };
+                // SAFETY: the synthesizer is resumed on the thread that owns it.
+                let resumed =
+                    self.queue.resume(Instant::now()) || unsafe { self.synth.continueSpeaking() };
                 let _ = reply.send(pause_answer(resumed));
             }
             Command::IsSpeaking { reply } => {
-                let speaking = self.speaking() || !self.queue.is_empty();
+                let speaking = self.busy() || !self.queue.is_empty();
                 let _ = reply.send(Ok(speaking));
             }
             Command::Init { reply } => {
@@ -515,6 +632,7 @@ impl Runtime {
                 } {
                     Some(_) => {
                         self.params.language = Some(tag);
+                        self.params.voice_id = None;
                         Ok(())
                     }
                     None => Err(SpeechError::new(ErrorKind::LanguageNotSupported)),
@@ -533,6 +651,20 @@ impl Runtime {
                     None => Err(SpeechError::new(ErrorKind::VoiceNotFound)),
                 };
                 let _ = reply.send(answer);
+            }
+            Command::ClearVoice { reply } => {
+                self.params.voice_id = None;
+                let _ = reply.send(Ok(()));
+            }
+            #[cfg(not(target_os = "macos"))]
+            Command::SetDucking { on, reply } => {
+                self.audio.ducking = on;
+                let _ = reply.send(self.audio.apply());
+            }
+            #[cfg(not(target_os = "macos"))]
+            Command::SetIgnoreSilentSwitch { on, reply } => {
+                self.audio.ignore_silent = on;
+                let _ = reply.send(self.audio.apply());
             }
             Command::SetRate { rate, reply } => {
                 self.params.rate = rate;
@@ -554,35 +686,75 @@ impl Runtime {
     }
 
     fn advance(&mut self) {
-        if self.speaking() {
+        if self.busy() || self.queue.holds() {
             return;
         }
-        if let Some(pending) = self.queue.pop_front() {
-            self.feed(pending);
+        match self.queue.pop() {
+            Some(pending) => self.feed(pending),
+            None => self.rest(),
         }
     }
 
-    fn speaking(&self) -> bool {
-        #[cfg(test)]
-        {
-            if let Some(forced) = self.speaking_override {
-                return forced;
-            }
+    fn busy(&self) -> bool {
+        lock(&self.registry).values().any(|active| !active.settled)
+    }
+
+    fn halt(&mut self) {
+        // SAFETY: the synthesizer is stopped on the thread that owns it.
+        unsafe {
+            self.synth
+                .stopSpeakingAtBoundary(AVSpeechBoundary::Immediate)
+        };
+        let cancelled: Vec<_> = lock(&self.registry)
+            .values_mut()
+            .filter(|active| !active.settled)
+            .map(|active| {
+                active.settled = true;
+                (active.id, Arc::clone(&active.sink))
+            })
+            .collect();
+        for (id, sink) in cancelled {
+            run_sink(
+                &sink,
+                UtteranceEvent {
+                    utterance_id: id,
+                    kind: UtteranceEventKind::Cancel,
+                },
+            );
         }
-        // SAFETY: a state query on the thread that owns the synthesizer.
-        unsafe { self.synth.isSpeaking() }
+    }
+
+    fn rest(&mut self) {
+        #[cfg(not(target_os = "macos"))]
+        self.audio.release();
     }
 
     fn feed(&mut self, pending: Pending) {
+        let silence = Duration::from_millis(self.params.silence_ms.into());
+        if let Some(pending) = self.queue.lead(pending, silence, Instant::now()) {
+            self.utter(pending);
+        }
+    }
+
+    fn elapse(&mut self, now: Instant) {
+        if let Some(pending) = self.queue.elapsed(now) {
+            self.utter(pending);
+        }
+    }
+
+    fn utter(&mut self, pending: Pending) {
         // SAFETY: the utterance is built and spoken on this thread.
         let utterance = unsafe { build_utterance(&self.params, &pending.text) };
         let address = std::ptr::from_ref(&*utterance) as usize;
         let Pending { id, sink, .. } = pending;
+        #[cfg(not(target_os = "macos"))]
+        self.audio.hold();
         lock(&self.registry).insert(
             address,
             Active {
                 id,
                 sink: Arc::new(Mutex::new(sink)),
+                settled: false,
                 _utterance: PinnedUtterance {
                     _utterance: utterance.clone(),
                 },
@@ -661,9 +833,11 @@ fn deliver(registry: &Registry, address: usize, kind: UtteranceEventKind, termin
         match terminal {
             true => entries
                 .remove(&address)
+                .filter(|active| !active.settled)
                 .map(|active| (active.id, active.sink)),
             false => entries
                 .get(&address)
+                .filter(|active| !active.settled)
                 .map(|active| (active.id, Arc::clone(&active.sink))),
         }
     };
@@ -732,15 +906,31 @@ fn synthesis_refusal(capable: bool, gathering: bool) -> Option<SpeechError> {
     None
 }
 
+// why: AVSpeechUtterance.rate is not linear in speed; these are speeds measured on standard voices
+const AV_RATE_CURVE: [(f32, f32); 8] = [
+    (0.5, 0.0),
+    (0.77, 0.25),
+    (1.0, 0.5),
+    (1.59, 0.6),
+    (1.96, 0.66),
+    (2.11, 0.7),
+    (2.81, 0.8),
+    (4.04, 1.0),
+];
+
 fn av_rate(rate: f32) -> f32 {
-    // SAFETY: framework constants, present on every Apple target.
-    let (min, max) = unsafe {
-        (
-            AVSpeechUtteranceMinimumSpeechRate,
-            AVSpeechUtteranceMaximumSpeechRate,
-        )
-    };
-    min + rate.clamp(0.0, 1.0) * (max - min)
+    let speed = rate_multiplier(rate);
+    let [(mut slower, mut low), ..] = AV_RATE_CURVE;
+    if speed <= slower {
+        return low;
+    }
+    for (faster, high) in AV_RATE_CURVE {
+        if speed <= faster {
+            return low + (speed - slower) / (faster - slower) * (high - low);
+        }
+        (slower, low) = (faster, high);
+    }
+    low
 }
 
 fn av_pitch(pitch: f32) -> f32 {
@@ -749,10 +939,6 @@ fn av_pitch(pitch: f32) -> f32 {
 
 fn av_volume(volume: f32) -> f32 {
     volume.clamp(0.0, 1.0)
-}
-
-fn pre_utterance_delay(ms: u32) -> f64 {
-    f64::from(ms) / 1000.0
 }
 
 fn voice_from_system(id: &str, name: &str, language: &str) -> Voice {
@@ -802,7 +988,6 @@ unsafe fn build_utterance(params: &Parameters, text: &str) -> Retained<AVSpeechU
         utterance.setRate(av_rate(params.rate));
         utterance.setPitchMultiplier(av_pitch(params.pitch));
         utterance.setVolume(av_volume(params.volume));
-        utterance.setPreUtteranceDelay(pre_utterance_delay(params.silence_ms));
         let voice = params
             .voice_id
             .as_deref()
@@ -948,10 +1133,12 @@ fn failed_synthesis() -> SpeechError {
 
 fn assemble(chunks: &Receiver<Chunk>) -> Result<Vec<u8>, SpeechError> {
     let mut pcm = Pcm::default();
+    let mut wait = SYNTHESIS_START_TIMEOUT;
     loop {
         let chunk = chunks
-            .recv_timeout(SYNTHESIS_CHUNK_TIMEOUT)
+            .recv_timeout(wait)
             .map_err(|_| SpeechError::new(ErrorKind::Backend))?;
+        wait = SYNTHESIS_CHUNK_TIMEOUT;
         match chunk {
             Chunk::Done => return pcm.wav(),
             Chunk::Unsupported => return Err(failed_synthesis()),
@@ -1038,17 +1225,54 @@ mod tests {
     }
 
     #[test]
-    fn rate_spans_the_avfoundation_bounds() {
-        // SAFETY: framework constants, present on every Apple target.
-        let (min, max) = unsafe {
+    fn speech_rate_follows_the_shared_speed_curve() {
+        let near = |rate: f32, wanted: f32| {
+            let got = av_rate(rate);
+            assert!((got - wanted).abs() < 0.001, "rate {rate} gave {got}");
+        };
+        near(-1.0, 0.0);
+        near(0.0, 0.0);
+        near(0.5, 0.5);
+        near(1.0, 0.831);
+        near(2.0, 1.0);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn ducking_and_the_silent_switch_choose_the_audio_category() {
+        let _turn = my_turn();
+        // SAFETY: the shared session and its category constants are read on this thread.
+        let (session, playback, solo) = unsafe {
             (
-                AVSpeechUtteranceMinimumSpeechRate,
-                AVSpeechUtteranceMaximumSpeechRate,
+                AVAudioSession::sharedInstance(),
+                AVAudioSessionCategoryPlayback.unwrap().to_string(),
+                AVAudioSessionCategorySoloAmbient.unwrap().to_string(),
             )
         };
-        assert_eq!(av_rate(0.0), min);
-        assert_eq!(av_rate(1.0), max);
-        assert_eq!(av_rate(0.5), min + (max - min) / 2.0);
+        let state = || {
+            // SAFETY: getters on the shared session.
+            unsafe {
+                (
+                    session.category().to_string(),
+                    session
+                        .categoryOptions()
+                        .contains(AVAudioSessionCategoryOptions::DuckOthers),
+                )
+            }
+        };
+        let mut audio = AudioSession {
+            ignore_silent: true,
+            ..AudioSession::default()
+        };
+        audio.apply().unwrap();
+        assert_eq!(state(), (playback.clone(), false));
+        audio.ducking = true;
+        audio.apply().unwrap();
+        assert_eq!(state(), (playback, true));
+        audio.ducking = false;
+        audio.ignore_silent = false;
+        audio.apply().unwrap();
+        assert_eq!(state(), (solo, false));
     }
 
     #[test]
@@ -1059,12 +1283,6 @@ mod tests {
         assert_eq!(av_volume(-1.0), 0.0);
         assert_eq!(av_volume(0.25), 0.25);
         assert_eq!(av_volume(1.5), 1.0);
-    }
-
-    #[test]
-    fn silence_becomes_pre_utterance_delay_seconds() {
-        assert_eq!(pre_utterance_delay(0), 0.0);
-        assert_eq!(pre_utterance_delay(1500), 1.5);
     }
 
     #[test]
@@ -1263,6 +1481,7 @@ mod tests {
             Active {
                 id: 3,
                 sink: Arc::new(Mutex::new(sink)),
+                settled: false,
                 _utterance: PinnedUtterance {
                     _utterance: utterance.clone(),
                 },
@@ -1392,6 +1611,7 @@ mod tests {
             Active {
                 id: 7,
                 sink: Arc::new(Mutex::new(sink)),
+                settled: false,
                 _utterance: PinnedUtterance {
                     _utterance: utterance.clone(),
                 },
@@ -1832,6 +2052,7 @@ mod tests {
         fn registered(&self) -> Vec<u64> {
             let mut ids: Vec<u64> = lock(&self.registry)
                 .values()
+                .filter(|active| !active.settled)
                 .map(|active| active.id)
                 .collect();
             ids.sort_unstable();
@@ -1880,14 +2101,12 @@ mod tests {
     fn an_interrupt_cancels_the_running_utterance_and_jumps_the_queue() {
         let mut rig = Rig::new();
         let first = rig.speak(false);
-        rig.runtime.speaking_override = Some(true);
         let second = rig.speak(false);
         let third = rig.speak(true);
-        assert_eq!(rig.runtime.queue.len(), 2);
+        assert_eq!(rig.seen(), [(first, UtteranceEventKind::Cancel)]);
+        assert_eq!(rig.runtime.queue.len(), 1);
+        assert_eq!(rig.registered(), [third]);
         assert!(rig.is_speaking());
-        rig.runtime.handle(Command::Advance);
-        assert_eq!(rig.registered(), [first]);
-        rig.runtime.speaking_override = Some(false);
         rig.report(first, DelegateEvent::Cancel);
         assert_eq!(rig.registered(), [third]);
         rig.report(third, DelegateEvent::Start);
@@ -1911,7 +2130,6 @@ mod tests {
     fn stop_cancels_the_running_utterance_and_drains_the_queue() {
         let mut rig = Rig::new();
         let running = rig.speak(false);
-        rig.runtime.speaking_override = Some(true);
         let first = rig.speak(false);
         let second = rig.speak(false);
         let (reply, answered) = oneshot::channel();
@@ -1921,25 +2139,111 @@ mod tests {
             rig.runtime.queue.is_empty(),
             "the queue is drained, not kept"
         );
-        assert_eq!(
-            rig.seen(),
-            [
-                (first, UtteranceEventKind::Cancel),
-                (second, UtteranceEventKind::Cancel),
-            ]
-        );
-        rig.runtime.speaking_override = Some(false);
+        let cancelled = [
+            (running, UtteranceEventKind::Cancel),
+            (first, UtteranceEventKind::Cancel),
+            (second, UtteranceEventKind::Cancel),
+        ];
+        assert_eq!(rig.seen(), cancelled);
+        assert!(!rig.is_speaking());
         rig.report(running, DelegateEvent::Cancel);
-        assert_eq!(
-            rig.seen(),
-            [
-                (first, UtteranceEventKind::Cancel),
-                (second, UtteranceEventKind::Cancel),
-                (running, UtteranceEventKind::Cancel),
-            ]
+        assert_eq!(rig.seen(), cancelled);
+        assert!(lock(&rig.registry).is_empty());
+    }
+
+    const SILENCE: Duration = Duration::from_secs(3);
+
+    impl Rig {
+        fn silent() -> Self {
+            let mut rig = Self::new();
+            rig.runtime.params.silence_ms = 3000;
+            rig
+        }
+
+        fn stop(&mut self) {
+            let (reply, answered) = oneshot::channel();
+            self.runtime.handle(Command::Stop { reply });
+            assert_eq!(answered.blocking_recv().unwrap(), Ok(()));
+        }
+
+        fn pause(&mut self) -> Result<(), SpeechError> {
+            let (reply, answered) = oneshot::channel();
+            self.runtime.handle(Command::Pause { reply });
+            answered.blocking_recv().unwrap()
+        }
+
+        fn resume(&mut self) -> Result<(), SpeechError> {
+            let (reply, answered) = oneshot::channel();
+            self.runtime.handle(Command::Resume { reply });
+            answered.blocking_recv().unwrap()
+        }
+
+        fn outlast_the_silence(&mut self) {
+            self.runtime.elapse(Instant::now() + SILENCE);
+        }
+    }
+
+    #[test]
+    fn a_silence_keeps_the_utterance_from_the_synthesizer_until_it_is_over() {
+        let mut rig = Rig::silent();
+        let first = rig.speak(false);
+        let second = rig.speak(false);
+        rig.runtime.elapse(Instant::now());
+        assert!(rig.registered().is_empty());
+        assert!(rig.is_speaking());
+        rig.runtime.handle(Command::Advance);
+        assert!(rig.registered().is_empty());
+        rig.outlast_the_silence();
+        assert_eq!(rig.registered(), [first]);
+        rig.report(first, DelegateEvent::Finish);
+        assert!(
+            rig.registered().is_empty(),
+            "the next one has a silence too"
         );
+        rig.outlast_the_silence();
+        assert_eq!(rig.registered(), [second]);
+    }
+
+    #[test]
+    fn a_stop_during_the_silence_cancels_without_ever_speaking() {
+        let mut rig = Rig::silent();
+        let first = rig.speak(false);
+        let second = rig.speak(false);
+        rig.stop();
+        rig.outlast_the_silence();
         assert!(rig.registered().is_empty());
         assert!(!rig.is_speaking());
+        assert_eq!(
+            rig.seen(),
+            [
+                (first, UtteranceEventKind::Cancel),
+                (second, UtteranceEventKind::Cancel),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_interrupt_during_the_silence_cancels_the_held_utterance() {
+        let mut rig = Rig::silent();
+        let first = rig.speak(false);
+        let second = rig.speak(true);
+        assert_eq!(rig.seen(), [(first, UtteranceEventKind::Cancel)]);
+        rig.outlast_the_silence();
+        assert_eq!(rig.registered(), [second]);
+    }
+
+    #[test]
+    fn a_pause_during_the_silence_holds_the_utterance_until_resume() {
+        let mut rig = Rig::silent();
+        let id = rig.speak(false);
+        assert_eq!(rig.pause(), Ok(()));
+        rig.outlast_the_silence();
+        assert!(rig.registered().is_empty());
+        assert!(rig.is_speaking());
+        assert!(rig.seen().is_empty());
+        assert_eq!(rig.resume(), Ok(()));
+        rig.outlast_the_silence();
+        assert_eq!(rig.registered(), [id]);
     }
 
     #[test]
@@ -1991,5 +2295,6 @@ mod tests {
             .unwrap()
             .expect("Apple numbers every utterance");
         assert!(id >= 1);
+        drive(NativeBackend.stop()).unwrap();
     }
 }

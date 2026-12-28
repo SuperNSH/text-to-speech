@@ -25,14 +25,17 @@ export function takeHeld(
   return { held, ended: held.some((raw) => TERMINAL.has(raw.kind)) };
 }
 
-function toEvent(raw: NativeUtteranceEvent): UtteranceEvent | null {
+export function toEvent(raw: NativeUtteranceEvent): UtteranceEvent | null {
   const kind: UtteranceKind | null =
     raw.kind === "start" || raw.kind === "finish" || raw.kind === "cancel"
       ? { type: raw.kind }
       : raw.kind === "progress"
         ? { type: "progress", location: raw.location ?? 0, length: raw.length ?? 0 }
         : raw.kind === "error"
-          ? { type: "error", error: asSpeechError({ code: raw.errorCode, message: raw.errorMessage }) }
+          ? {
+              type: "error",
+              error: asSpeechError({ code: raw.errorCode, message: raw.errorMessage, status: raw.errorStatus }),
+            }
           : null;
   return kind === null ? null : { utteranceId: raw.utteranceId, kind };
 }
@@ -41,7 +44,10 @@ export function rustBackend(): SpeechBackend {
   return new RustBackend();
 }
 
+const DEVICE = {};
+
 class RustBackend implements SpeechBackend {
+  readonly device = DEVICE;
   private readonly native: NativeSpeech;
   private readonly sinks = new Map<UtteranceId, (event: UtteranceEvent) => void>();
   private readonly early: NativeUtteranceEvent[] = [];
@@ -60,7 +66,7 @@ class RustBackend implements SpeechBackend {
   }
 
   isAvailable(): Promise<boolean> {
-    return Promise.resolve(true);
+    return this.settle(() => this.native.isAvailable());
   }
 
   speak(text: string, interrupt: boolean, onEvent: (event: UtteranceEvent) => void): Promise<UtteranceId | null> {
@@ -135,6 +141,22 @@ class RustBackend implements SpeechBackend {
 
   setSilence(ms: number): Promise<void> {
     return this.settle(() => this.native.setSilence(ms));
+  }
+
+  clearVoice(): Promise<void> {
+    return this.settle(() => this.native.clearVoice());
+  }
+
+  setEngine(name: string): Promise<void> {
+    return this.settle(() => this.native.setEngine(name));
+  }
+
+  setDucking(on: boolean): Promise<void> {
+    return this.settle(() => this.native.setDucking(on));
+  }
+
+  setIgnoreSilentSwitch(on: boolean): Promise<void> {
+    return this.settle(() => this.native.setIgnoreSilentSwitch(on));
   }
 
   private receive(raw: NativeUtteranceEvent): void {

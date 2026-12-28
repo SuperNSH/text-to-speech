@@ -1,10 +1,12 @@
 use std::{cell::RefCell, collections::VecDeque, future::ready, rc::Rc};
 
+use tokio::sync::oneshot;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 use web_sys::{
     SpeechSynthesis, SpeechSynthesisEvent, SpeechSynthesisUtterance, SpeechSynthesisVoice,
 };
 
+use super::rate_multiplier;
 use crate::{
     backend::{Backend, BackendFuture, EventSink},
     error::{ErrorKind, SpeechError},
@@ -29,6 +31,7 @@ struct Settings {
     volume: Option<f32>,
     language: Option<String>,
     voice: Option<String>,
+    silence_ms: u32,
 }
 
 struct Waiting {
@@ -58,6 +61,7 @@ std::thread_local! {
             volume: None,
             language: None,
             voice: None,
+            silence_ms: 0,
         },
         next_id: 1,
         current: None,
@@ -191,6 +195,7 @@ fn begin(settings: Settings, id: UtteranceId, text: String, sink: EventSink) -> 
         );
         return false;
     };
+    let silence = i32::try_from(settings.silence_ms).unwrap_or(i32::MAX);
     let hand_over = Closure::<dyn Fn()>::new({
         let live = Rc::clone(&live);
         move || {
@@ -215,7 +220,10 @@ fn begin(settings: Settings, id: UtteranceId, text: String, sink: EventSink) -> 
         }
     });
     if window
-        .set_timeout_with_callback(hand_over.into_js_value().unchecked_ref())
+        .set_timeout_with_callback_and_timeout_and_arguments_0(
+            hand_over.into_js_value().unchecked_ref(),
+            silence,
+        )
         .is_err()
     {
         finished(
@@ -354,15 +362,60 @@ fn run_queue() {
 }
 
 fn map_rate(rate: f32) -> f32 {
-    if rate <= 0.5 {
-        0.1 + rate * 1.8
-    } else {
-        1.0 + (rate - 0.5) * 18.0
-    }
+    rate_multiplier(rate)
 }
 
 fn map_pitch(pitch: f32) -> f32 {
-    (pitch - 0.5) * (2.0 / 1.5)
+    pitch.clamp(0.0, 2.0)
+}
+
+const VOICE_WAIT_MS: i32 = 2000;
+
+fn listed_voices(synthesis: &SpeechSynthesis) -> Vec<SpeechSynthesisVoice> {
+    synthesis
+        .get_voices()
+        .to_vec()
+        .into_iter()
+        .filter_map(|value| value.dyn_into::<SpeechSynthesisVoice>().ok())
+        .collect()
+}
+
+async fn loaded_voices() -> Result<Vec<SpeechSynthesisVoice>, SpeechError> {
+    let unavailable = || SpeechError::new(ErrorKind::NotAvailable);
+    let synthesis = synthesis().ok_or_else(unavailable)?;
+    let voices = listed_voices(&synthesis);
+    if !voices.is_empty() {
+        return Ok(voices);
+    }
+    let window = web_sys::window().ok_or_else(unavailable)?;
+    let (sender, changed) = oneshot::channel::<()>();
+    let sender = RefCell::new(Some(sender));
+    let wake = Closure::<dyn Fn()>::new(move || {
+        if let Some(sender) = sender.borrow_mut().take() {
+            let _ = sender.send(());
+        }
+    })
+    .into_js_value();
+    synthesis
+        .add_event_listener_with_callback("voiceschanged", wake.unchecked_ref())
+        .map_err(|_| SpeechError::new(ErrorKind::Backend))?;
+    let timer = window
+        .set_timeout_with_callback_and_timeout_and_arguments_0(wake.unchecked_ref(), VOICE_WAIT_MS);
+    if timer.is_ok() {
+        let _ = changed.await;
+    }
+    let _ = synthesis.remove_event_listener_with_callback("voiceschanged", wake.unchecked_ref());
+    Ok(listed_voices(&synthesis))
+}
+
+fn language_matches(voice: &str, tag: &str) -> bool {
+    let normal = |tag: &str| tag.replace('_', "-").to_ascii_lowercase();
+    let (voice, tag) = (normal(voice), normal(tag));
+    let narrows = |long: &str, short: &str| {
+        long.strip_prefix(short)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    };
+    narrows(&voice, &tag) || narrows(&tag, &voice)
 }
 
 fn terminal_for_error(error: &str) -> UtteranceEventKind {
@@ -401,11 +454,7 @@ impl Backend for NativeBackend {
     }
 
     fn is_available(&self) -> BackendFuture<'_, Result<bool, SpeechError>> {
-        Box::pin(ready(if synthesis().is_some() {
-            Ok(true)
-        } else {
-            Err(SpeechError::new(ErrorKind::NotAvailable))
-        }))
+        Box::pin(ready(Ok(synthesis().is_some())))
     }
 
     fn speak(
@@ -479,16 +528,7 @@ impl Backend for NativeBackend {
     }
 
     fn voices(&self) -> BackendFuture<'_, Result<Vec<Voice>, SpeechError>> {
-        Box::pin(ready(match synthesis() {
-            Some(synthesis) => Ok(synthesis
-                .get_voices()
-                .to_vec()
-                .into_iter()
-                .filter_map(|value| value.dyn_into::<SpeechSynthesisVoice>().ok())
-                .map(voice_of)
-                .collect()),
-            None => Err(SpeechError::new(ErrorKind::NotAvailable)),
-        }))
+        Box::pin(async { Ok(loaded_voices().await?.into_iter().map(voice_of).collect()) })
     }
 
     fn engines(&self) -> BackendFuture<'_, Result<Vec<Engine>, SpeechError>> {
@@ -504,21 +544,16 @@ impl Backend for NativeBackend {
     }
 
     fn languages(&self) -> BackendFuture<'_, Result<Vec<String>, SpeechError>> {
-        Box::pin(ready(match synthesis() {
-            Some(synthesis) => {
-                let mut languages: Vec<String> = synthesis
-                    .get_voices()
-                    .to_vec()
-                    .into_iter()
-                    .filter_map(|value| value.dyn_into::<SpeechSynthesisVoice>().ok())
-                    .map(|voice| voice.lang())
-                    .collect();
-                languages.sort();
-                languages.dedup();
-                Ok(languages)
-            }
-            None => Err(SpeechError::new(ErrorKind::NotAvailable)),
-        }))
+        Box::pin(async {
+            let mut languages: Vec<String> = loaded_voices()
+                .await?
+                .into_iter()
+                .map(|voice| voice.lang())
+                .collect();
+            languages.sort();
+            languages.dedup();
+            Ok(languages)
+        })
     }
 
     fn max_speech_input_length(&self) -> BackendFuture<'_, Result<Option<usize>, SpeechError>> {
@@ -526,8 +561,22 @@ impl Backend for NativeBackend {
     }
 
     fn set_language(&self, tag: &str) -> BackendFuture<'_, Result<(), SpeechError>> {
-        with_state(|state| state.settings.language = Some(tag.to_owned()));
-        Box::pin(ready(Ok(())))
+        let tag = tag.to_owned();
+        Box::pin(async move {
+            let voices = loaded_voices().await?;
+            if !voices.is_empty()
+                && !voices
+                    .iter()
+                    .any(|voice| language_matches(&voice.lang(), &tag))
+            {
+                return Err(SpeechError::new(ErrorKind::LanguageNotSupported));
+            }
+            with_state(|state| {
+                state.settings.language = Some(tag);
+                state.settings.voice = None;
+            });
+            Ok(())
+        })
     }
 
     fn set_voice(&self, id: &str) -> BackendFuture<'_, Result<(), SpeechError>> {
@@ -550,43 +599,175 @@ impl Backend for NativeBackend {
         Box::pin(ready(Ok(())))
     }
 
-    fn set_silence(&self, _ms: u32) -> BackendFuture<'_, Result<(), SpeechError>> {
+    fn set_silence(&self, ms: u32) -> BackendFuture<'_, Result<(), SpeechError>> {
+        with_state(|state| state.settings.silence_ms = ms);
+        Box::pin(ready(Ok(())))
+    }
+
+    fn clear_voice(&self) -> BackendFuture<'_, Result<(), SpeechError>> {
+        with_state(|state| state.settings.voice = None);
         Box::pin(ready(Ok(())))
     }
 }
 
 #[cfg(all(test, target_arch = "wasm32"))]
 mod tests {
+    use wasm_bindgen_futures::JsFuture;
+    use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
+
     use super::*;
+
+    wasm_bindgen_test_configure!(run_in_browser);
+
+    #[wasm_bindgen(inline_js = "
+        export function install(loaded) {
+            const voice = (uri, lang) => Object.create(SpeechSynthesisVoice.prototype, {
+                voiceURI: { value: uri }, name: { value: uri }, lang: { value: lang }, localService: { value: true },
+            });
+            const all = [voice('fr', 'fr-FR'), voice('de', 'de-DE'), voice('en', 'en-US')];
+            const synthesis = new EventTarget();
+            let voices = loaded ? all : [];
+            synthesis.spoken = [];
+            synthesis.speaking = false;
+            synthesis.getVoices = () => {
+                if (voices.length === 0 && !synthesis.loading) {
+                    synthesis.loading = true;
+                    setTimeout(() => {
+                        voices = all;
+                        synthesis.dispatchEvent(new Event('voiceschanged'));
+                    }, 50);
+                }
+                return voices;
+            };
+            synthesis.speak = (utterance) => synthesis.spoken.push(utterance);
+            synthesis.cancel = () => {};
+            synthesis.pause = () => {};
+            synthesis.resume = () => {};
+            Object.defineProperty(window, 'speechSynthesis', { configurable: true, value: synthesis });
+            window.SpeechSynthesisUtterance = class {
+                constructor(text) { this.text = text; this.lang = ''; this.voice = null; this.pitch = 1; this.rate = 1; }
+            };
+        }
+        export function spoken() {
+            return window.speechSynthesis.spoken.map((u) => [u.text, u.voice ? u.voice.voiceURI : '', u.lang, u.pitch, u.rate].join('|'));
+        }
+        export function later(ms) {
+            return new Promise((resolve) => setTimeout(resolve, ms));
+        }
+    ")]
+    unsafe extern "C" {
+        fn install(loaded: bool);
+        fn spoken() -> Vec<String>;
+        fn later(ms: i32) -> js_sys::Promise;
+    }
+
+    async fn wait(ms: i32) {
+        JsFuture::from(later(ms)).await.unwrap();
+    }
+
+    async fn said(text: &str) -> Vec<String> {
+        NativeBackend
+            .speak(text, true, Box::new(|_| ()))
+            .await
+            .unwrap();
+        wait(20).await;
+        spoken()
+    }
+
+    #[wasm_bindgen_test]
+    async fn voices_wait_for_the_browser_to_load_them() {
+        install(false);
+        let voices = NativeBackend.voices().await.unwrap();
+        assert_eq!(voices.len(), 3);
+    }
+
+    #[wasm_bindgen_test]
+    async fn languages_wait_for_the_browser_to_load_them() {
+        install(false);
+        let languages = NativeBackend.languages().await.unwrap();
+        assert_eq!(languages, ["de-DE", "en-US", "fr-FR"]);
+    }
+
+    #[wasm_bindgen_test]
+    async fn an_unknown_language_is_refused() {
+        install(false);
+        let error = NativeBackend.set_language("xx-XX").await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LanguageNotSupported);
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_language_set_after_a_voice_wins() {
+        install(true);
+        NativeBackend.set_voice("fr").await.unwrap();
+        NativeBackend.set_language("de-DE").await.unwrap();
+        let spoken = said("hallo").await;
+        assert!(
+            spoken.last().unwrap().starts_with("hallo||de-DE|"),
+            "{spoken:?}"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn clearing_the_voice_returns_to_the_language() {
+        install(true);
+        NativeBackend.set_language("de-DE").await.unwrap();
+        NativeBackend.set_voice("fr").await.unwrap();
+        NativeBackend.clear_voice().await.unwrap();
+        let spoken = said("hallo").await;
+        assert!(
+            spoken.last().unwrap().starts_with("hallo||de-DE|"),
+            "{spoken:?}"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn silence_holds_the_utterance_back() {
+        install(true);
+        NativeBackend.set_silence(300).await.unwrap();
+        assert!(said("later").await.is_empty());
+        wait(400).await;
+        assert_eq!(spoken().len(), 1);
+        NativeBackend.set_silence(0).await.unwrap();
+    }
+
+    #[wasm_bindgen_test]
+    fn normal_pitch_is_the_browser_default() {
+        assert!(close(map_pitch(1.0), 1.0));
+    }
 
     fn close(left: f32, right: f32) -> bool {
         (left - right).abs() < 1e-4
     }
 
-    #[test]
-    fn map_rate_covers_the_utterance_range() {
-        assert!(close(map_rate(0.0), 0.1));
-        assert!(close(map_rate(1.0), 10.0));
+    #[wasm_bindgen_test]
+    fn map_rate_follows_the_shared_speed_curve() {
+        for (rate, speed) in [
+            (0.0, 0.5),
+            (0.25, 0.75),
+            (0.5, 1.0),
+            (0.75, 2.0),
+            (1.0, 3.0),
+        ] {
+            assert!(close(map_rate(rate), speed), "rate {rate}");
+        }
     }
 
-    #[test]
-    fn map_rate_puts_the_api_normal_on_the_browser_default() {
-        assert!(close(map_rate(0.5), 1.0));
-    }
-
-    #[test]
-    fn map_rate_is_linear_on_each_half() {
-        assert!(close(map_rate(0.25), 0.55));
-        assert!(close(map_rate(0.75), 5.5));
-    }
-
-    #[test]
-    fn map_pitch_covers_the_utterance_range() {
-        assert!(close(map_pitch(0.5), 0.0));
+    #[wasm_bindgen_test]
+    fn pitch_passes_through_to_the_browser() {
+        assert!(close(map_pitch(0.5), 0.5));
         assert!(close(map_pitch(2.0), 2.0));
     }
 
-    #[test]
+    #[wasm_bindgen_test]
+    fn a_language_tag_matches_its_voices_across_separators() {
+        assert!(language_matches("en_US", "en-us"));
+        assert!(language_matches("en-GB", "en"));
+        assert!(language_matches("de", "de-DE"));
+        assert!(!language_matches("en-US", "en-GB"));
+        assert!(!language_matches("fil-PH", "fi"));
+    }
+
+    #[wasm_bindgen_test]
     fn canceled_and_interrupted_are_cancels() {
         assert_eq!(terminal_for_error("canceled"), UtteranceEventKind::Cancel);
         assert_eq!(
@@ -595,7 +776,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[wasm_bindgen_test]
     fn language_and_voice_faults_carry_their_own_codes() {
         assert_eq!(
             terminal_for_error("language-unavailable"),
@@ -607,7 +788,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[wasm_bindgen_test]
     fn synthesis_faults_are_synthesis_failed() {
         for error in ["synthesis-failed", "text-too-long", "invalid-argument"] {
             assert_eq!(
@@ -617,7 +798,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[wasm_bindgen_test]
     fn service_faults_are_backend() {
         for error in [
             "audio-busy",
