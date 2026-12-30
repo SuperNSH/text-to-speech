@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.6.1] - 2026-12-30
+
+- Require NSH 0.12.0.
+
 ## [0.6.0] - 2026-12-28
 
 - **Breaking:** `rate` means the same speed everywhere: 0 is half speed, 0.5 is normal and 1 is three times normal.
