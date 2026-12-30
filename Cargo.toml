@@ -26,7 +26,7 @@ name = "platform"
 harness = false
 
 [dependencies]
-nsh-core = "0.11.1"
+nsh-core = "0.12.0"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["sync", "time"] }
 
